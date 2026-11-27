@@ -23,20 +23,7 @@ Hushcast streams everything playing on your PC straight to iPhone over your loca
 
 ## Quick Start (Windows + iPhone)
 
-### 1. First-Time iPhone Certificate Setup
-iOS Safari requires a trusted HTTPS origin for Web Crypto (`crypto.subtle`), AudioWorklet, Media Session, and Wake Lock. Do this once per iPhone:
-
-1. Start Hushcast with `--ca-port 8080` (or AirDrop/transfer `%APPDATA%\hushcast\certs\hushcast-ca.mobileconfig` or `hushcast-ca.crt` to your iPhone):
-   ```powershell
-   .\hushcast.exe --ca-port 8080
-   ```
-2. Open `http://<LAN_IP>:8080/` in iPhone Safari, verify the **SHA-256 fingerprint** matches the terminal output, and tap **Install Hushcast CA Profile**.
-3. On your iPhone:
-   - **Settings > Profile Downloaded** -> install the profile.
-   - **Settings > General > About > Certificate Trust Settings** -> enable full trust for **Hushcast Local CA**.
-4. Stop Hushcast (`q` + Enter) and start it normally without `--ca-port`.
-
-### 2. Run Hushcast
+### 1. Run Hushcast
 ```powershell
 # Start streaming the default output device (Opus, port 8443)
 .\hushcast.exe
@@ -48,16 +35,8 @@ iOS Safari requires a trusted HTTPS origin for Web Crypto (`crypto.subtle`), Aud
 .\hushcast.exe --device "Speakers"
 ```
 
-### Interactive Terminal Commands
-While Hushcast is running, type a key and press Enter:
-- `p` — Re-open the 2-minute pairing window and print a new QR code
-- `k` — Kick all connected clients, revoke all resume secrets, and rotate keys
-- `q` — Quit
-
----
-
-## Connecting & Controls
-1. Start Hushcast on your PC and scan the terminal QR code with the iPhone Camera app.
+## 2. Connecting & Controls
+1. Scan the terminal QR code with the iPhone Camera app.
 2. Tap **Tap to start** in Safari (required by iOS before audio playback can begin).
 3. Choose a **Buffer Mode** (saved locally; updates both the client jitter buffer and the server's per-client send queue without resetting the codec):
 
@@ -68,6 +47,14 @@ While Hushcast is running, type a key and press Enter:
 | `Low (150 ms)` | Fixed 150 ms | 250 ms |  Good Wi-Fi only |
 | `Very low (80 ms)` | Fixed 80 ms | 150 ms | Good Wi-Fi only |
 | `Minimum (40 ms)` | Fixed 40 ms | 100 ms | Good Wi-Fi only |
+
+### Interactive Terminal Commands
+While Hushcast is running, type a key and press Enter:
+- `p` — Re-open the 2-minute pairing window and print a new QR code
+- `k` — Kick all connected clients, revoke all resume secrets, and rotate keys
+- `q` — Quit
+
+---
 
 ### Live Stats
 - **Latency (`NNN ms`)**: Estimated end-to-end latency = half the smoothed WebSocket ping/pong RTT + current buffer target + ~26 ms Opus frame/decode overhead + `AudioContext` `outputLatency` (or `baseLatency`) + server `--capture-buffer-ms`.
