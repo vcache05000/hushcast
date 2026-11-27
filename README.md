@@ -35,7 +35,7 @@ Hushcast streams everything playing on your PC straight to iPhone over your loca
 .\hushcast.exe --device "Speakers"
 ```
 
-### 2. Connecting & Controls
+### 2. Connecting
 1. Scan the terminal QR code with the iPhone Camera app.
 2. Tap **Tap to start** in Safari (required by iOS before audio playback can begin).
 3. Choose a **Buffer Mode** (saved locally; updates both the client jitter buffer and the server's per-client send queue without resetting the codec):
