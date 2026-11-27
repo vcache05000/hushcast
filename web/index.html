@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>Hushcast</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --card: #141923;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 16px;
+    }
+    .card {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      background: var(--card);
+      border: 1px solid #1e293b;
+      border-radius: 20px;
+      padding: 24px 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 18px;
+      height: 32px;
+    }
+    h1 { margin: 0; font-size: 1.3rem; letter-spacing: -0.02em; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.76rem;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: var(--muted);
+      height: 28px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 0;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    .tap-btn {
+      width: 100%;
+      height: 58px;
+      font-size: 1.1rem;
+      font-weight: 600;
+      border: none;
+      border-radius: 14px;
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+    }
+    .tap-btn:active { transform: scale(0.98); }
+    .tap-btn.active { background: #1e293b; color: var(--text); border: 1px solid #334155; }
+    .control { margin-top: 16px; }
+    .control label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.86rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+      height: 20px;
+    }
+    .mono-num {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+    input[type="range"] { width: 100%; accent-color: var(--accent); height: 26px; }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 14px;
+      height: 32px;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+    select {
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 6px 8px;
+      font-size: 0.80rem;
+      width: 224px;
+      flex-shrink: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .stats {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid #1e293b;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .stat-cell {
+      height: 44px;
+      overflow: hidden;
+    }
+    .stat-val {
+      display: block;
+      color: var(--text);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.86rem;
+      font-weight: 600;
+      margin-top: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .banner {
+      display: none;
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      top: 12px;
+      z-index: 50;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 0.82rem;
+      line-height: 1.35;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+    }
+    .banner.show { display: block; }
+    .banner.err { background: rgba(127, 29, 29, 0.96); border: 1px solid #ef4444; color: #fecaca; }
+    .banner.info { background: rgba(20, 83, 45, 0.96); border: 1px solid #22c55e; color: #bbf7d0; }
+    .overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(11, 14, 20, 0.92);
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      text-align: center;
+      padding: 24px;
+      cursor: pointer;
+    }
+    .overlay.show { display: flex; }
+    .overlay h2 { margin: 0 0 8px; font-size: 1.5rem; }
+    .overlay p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+    /* 1px offscreen media element so iOS Safari treats Web Audio as active media playback */
+    #bg-audio {
+      position: fixed;
+      left: -9999px;
+      top: -9999px;
+      width: 1px;
+      height: 1px;
+      opacity: 0.01;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div id="error-banner" class="banner err" role="alert"></div>
+    <div id="recover-banner" class="banner info"></div>
+
+    <div class="header">
+      <h1>Hushcast</h1>
+      <div class="chip">
+        <span id="status-dot" class="dot"></span>
+        <span id="status-text">Idle</span>
+      </div>
+    </div>
+
+    <button id="start-btn" class="tap-btn" type="button">Tap to start</button>
+
+    <div class="control">
+      <label for="volume"><span>Volume</span><span id="volume-val" class="mono-num">100%</span></label>
+      <input id="volume" type="range" min="0" max="150" value="100">
+    </div>
+
+    <div class="row">
+      <label for="mode-select">Buffer Mode</label>
+      <select id="mode-select">
+        <option value="auto">Auto (default)</option>
+        <option value="stable">Stable (400 ms)</option>
+        <option value="low_150">Low (150 ms)</option>
+        <option value="very_low_80">Very low (80 ms)</option>
+        <option value="min_40">Minimum (40 ms)</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <label for="bg-toggle">Background mode (iOS media)</label>
+      <input id="bg-toggle" type="checkbox" checked>
+    </div>
+
+    <div class="row">
+      <label for="wake-toggle">Keep screen awake (Wake Lock)</label>
+      <input id="wake-toggle" type="checkbox" checked>
+    </div>
+
+    <div class="stats">
+      <div class="stat-cell">Latency<span id="stat-latency" class="stat-val">-- ms</span></div>
+      <div class="stat-cell">Buffer<span id="stat-buffer" class="stat-val">-- ms</span></div>
+      <div class="stat-cell">Drop<span id="stat-drops" class="stat-val">0</span></div>
+    </div>
+  </main>
+
+  <div id="resume-overlay" class="overlay">
+    <h2>Tap to resume</h2>
+    <p>iOS paused audio playback. Tap anywhere to continue.</p>
+  </div>
+
+  <audio id="bg-audio" playsinline autoplay></audio>
+  <script src="/app.js"></script>
+</body>
+</html>
