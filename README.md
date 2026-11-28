@@ -21,6 +21,12 @@ Hushcast streams everything playing on your PC straight to iPhone over your loca
 
 ---
 
+## Screenshots
+
+<img width="529" height="1002" alt="iPhone Screenshot" src="https://github.com/user-attachments/assets/a26301da-bb97-4ca8-b74d-c44442ac7de2" />
+
+---
+
 ## Quick Start (Windows + iPhone)
 
 ### 1. Run Hushcast
