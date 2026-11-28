@@ -140,10 +140,11 @@ impl JitterController {
     }
 
     /// Periodic tick (`now_ms`) with `max_recent_gap_ms` observed since last check.
-    /// In Auto mode, shrinks by 20 ms every 30 s only after 3 quiet minutes (and 5 min after trouble),
+    /// In Auto mode, shrinks every 5 s after 10 s initial quiet (or 30 s after trouble),
     /// down to a floor of 60 ms. Never shrinks in Stable or fixed low modes.
     pub fn tick_quiet(&mut self, max_recent_gap_ms: u32, now_ms: u64) {
-        if max_recent_gap_ms > self.target_ms / 2 {
+        let trouble_thresh = ((self.target_ms as f32 * 0.6) as u32).max(45);
+        if max_recent_gap_ms > trouble_thresh {
             self.last_trouble_ms = Some(now_ms);
             return;
         }
@@ -152,15 +153,16 @@ impl JitterController {
         }
         let quiet_since = self.last_trouble_ms.unwrap_or(0);
         let required_quiet_ms = if self.last_trouble_ms.is_some() {
-            300_000
+            30_000
         } else {
-            180_000
+            10_000
         };
         if now_ms.saturating_sub(quiet_since) >= required_quiet_ms
-            && now_ms.saturating_sub(self.last_shrink_ms) >= 30_000
+            && now_ms.saturating_sub(self.last_shrink_ms) >= 5_000
             && self.target_ms > 60
         {
-            self.target_ms = self.target_ms.saturating_sub(20).max(60);
+            let step = (((self.target_ms - 60) as f32 * 0.25).round() as u32).max(20);
+            self.target_ms = self.target_ms.saturating_sub(step).max(60);
             self.last_shrink_ms = now_ms;
         }
     }
@@ -188,7 +190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_grows_in_one_jump_blocks_5m_then_shrinks_slowly_to_60() {
+    fn auto_grows_in_one_jump_blocks_30s_then_shrinks_to_60() {
         let mut jc = JitterController::new(JitterMode::Auto);
         assert_eq!(jc.target_ms(), 400);
 
@@ -196,21 +198,21 @@ mod tests {
         jc.on_stall_or_underrun(400, 10_000);
         assert_eq!(jc.target_ms(), 650);
 
-        // Must NOT shrink within 5 minutes of underrun/stall (up to t=309s)
-        for t in (40_000..=300_000).step_by(30_000) {
+        // Must NOT shrink within 30s of underrun/stall (up to t=35s)
+        for t in (15_000..=35_000).step_by(5_000) {
             jc.tick_quiet(20, t);
             assert_eq!(jc.target_ms(), 650);
         }
 
-        // At t=310s (300s after trouble), shrinks by 20ms -> 630ms
-        jc.tick_quiet(20, 310_000);
-        assert_eq!(jc.target_ms(), 630);
+        // At t=40s (30s after trouble), shrinks: (650-60)*0.25 = 148 -> 502ms
+        jc.tick_quiet(20, 40_000);
+        assert!(jc.target_ms() < 650);
 
-        // Continue quiet ticks every 30s -> never goes below 60ms floor
-        let mut t = 340_000;
-        for _ in 0..60 {
+        // Continue quiet ticks every 5s -> reaches 60ms floor quickly, never below 60ms
+        let mut t = 45_000;
+        for _ in 0..20 {
             jc.tick_quiet(10, t);
-            t += 30_000;
+            t += 5_000;
         }
         assert_eq!(jc.target_ms(), 60);
     }

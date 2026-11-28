@@ -45,6 +45,7 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
         } else {
           this.targetMs = Math.max(60, Math.min(1500, this.targetMs));
         }
+        this.trimToMaxAllowed(0);
       } else if (msg.type === "gap") {
         const gapMs = msg.gapMs || 0;
         if (gapMs > this.maxRecentGapMs) this.maxRecentGapMs = gapMs;
@@ -97,10 +98,10 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
 
   tickAdaptation() {
     const now = this.elapsedMs;
-    if (now - this.lastTickCheckMs < 30000) return;
+    if (now - this.lastTickCheckMs < 5000) return;
     this.lastTickCheckMs = now;
 
-    if (this.maxRecentGapMs > this.targetMs * 0.5) {
+    if (this.maxRecentGapMs > Math.max(45, this.targetMs * 0.6)) {
       this.lastTroubleMs = now;
       this.maxRecentGapMs = 0;
       return;
@@ -109,19 +110,26 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
 
     if (this.mode !== "auto") return;
     const quietSince = this.lastTroubleMs !== null ? this.lastTroubleMs : 0;
-    const requiredQuietMs = this.lastTroubleMs !== null ? 300000 : 180000;
-    if (now - quietSince >= requiredQuietMs && now - this.lastShrinkMs >= 30000 && this.targetMs > 60) {
-      this.targetMs = Math.max(60, this.targetMs - 20);
+    const requiredQuietMs = this.lastTroubleMs !== null ? 30000 : 10000;
+    if (now - quietSince >= requiredQuietMs && now - this.lastShrinkMs >= 5000 && this.targetMs > 60) {
+      const step = Math.max(20, Math.round((this.targetMs - 60) * 0.25));
+      this.targetMs = Math.max(60, this.targetMs - step);
       this.lastShrinkMs = now;
     }
   }
 
-  handleOverflow(incomingFrames) {
-    // Only drop if buffer exceeds target + 400 ms after a long stall burst.
-    const maxFrames = Math.floor(((this.targetMs + 400) / 1000) * this.sampleRate);
+  maxExcessMs() {
+    if (this.mode === "min_40" || this.mode === "very_low_80") return 40;
+    if (this.mode === "low_150") return 60;
+    return 200;
+  }
+
+  trimToMaxAllowed(incomingFrames) {
+    const maxFrames = Math.floor(((this.targetMs + this.maxExcessMs()) / 1000) * this.sampleRate);
     if (this.available + incomingFrames > maxFrames) {
       const targetFrames = Math.floor((this.targetMs / 1000) * this.sampleRate);
       const toDrop = Math.min(this.available, Math.max(0, this.available + incomingFrames - targetFrames));
+      if (toDrop <= 0) return;
       this.readPos = (this.readPos + toDrop) % this.capacityFrames;
       this.available -= toDrop;
       this.overflowDrops += 1;
@@ -135,6 +143,10 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
       }
       this.port.postMessage({ type: "overflow_drop", droppedMs: (toDrop / this.sampleRate) * 1000 });
     }
+  }
+
+  handleOverflow(incomingFrames) {
+    this.trimToMaxAllowed(incomingFrames);
   }
 
   pushPcm16(arrayBuffer) {
@@ -182,10 +194,12 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
     this.elapsedMs += (n / this.sampleRate) * 1000;
     this.tickAdaptation();
 
-    // Gentle +-0.2% playback rate adjustment for PC/phone clock drift
+    // Gentle playback rate adjustment for PC/phone clock drift and draining excess buffer
     const availMs = (this.available / this.sampleRate) * 1000;
     const errMs = availMs - this.targetMs;
-    const rate = 1.0 + Math.max(-0.002, Math.min(0.002, errMs / 25000));
+    const rate = errMs >= 0
+      ? 1.0 + Math.min(0.005, errMs / 4000)
+      : 1.0 + Math.max(-0.002, errMs / 25000);
     const needed = Math.ceil(n * rate) + 2;
 
     if (!this.primed || this.available < needed) {

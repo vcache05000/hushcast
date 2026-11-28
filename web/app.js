@@ -1,10 +1,15 @@
 (() => {
+  const appEl = document.getElementById("app");
   const startBtn = document.getElementById("start-btn");
-  const statusDot = document.getElementById("status-dot");
   const statusText = document.getElementById("status-text");
+  const meterBars = Array.from(document.getElementById("meter").children);
+  const hintEl = document.getElementById("hint");
+  const whyEl = document.getElementById("why");
+  const tlEl = document.getElementById("tl");
   const volumeSlider = document.getElementById("volume");
   const volumeVal = document.getElementById("volume-val");
   const modeSelect = document.getElementById("mode-select");
+  const modeButtons = Array.from(modeSelect.querySelectorAll("button[data-mode]"));
   const bgToggle = document.getElementById("bg-toggle");
   const wakeToggle = document.getElementById("wake-toggle");
   const statLatency = document.getElementById("stat-latency");
@@ -15,6 +20,145 @@
   const resumeOverlay = document.getElementById("resume-overlay");
   const bgAudioEl = document.getElementById("bg-audio");
 
+  const PLAY_SVG = '<svg class="play" viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z"/></svg>';
+  const EQ_HTML = '<div class="eq"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>';
+  const GRACE_PERIOD_S = 600;
+
+  // Network display-state thresholds (display-only; never affect playback)
+  const UNSTABLE_ENTER_COUNT = 3;        // drops/late events inside rolling window to enter unstable
+  const UNSTABLE_ENTER_WINDOW_MS = 5000; // 5 s rolling window
+  const STABLE_RETURN_MS = 10000;        // 10 s with zero drops/late events before returning to stable
+  const MIN_DWELL_MS = 3000;             // 3 s min dwell before changing to a BETTER state
+  const RECONNECT_DEBOUNCE_MS = 1000;    // 1 s continuous close/stall before showing reconnecting
+  const FLAP_GUARD_CHANGES = 3;          // > 3 state changes in 30 s holds at unstable
+  const FLAP_GUARD_WINDOW_MS = 30000;    // 30 s flap detection window
+  const FLAP_GUARD_CLEAN_MS = 15000;     // 15 s clean data to release flap guard
+
+  const NET_LABELS = {
+    stable: "Stable",
+    unstable: "Unstable network",
+    reconnecting: "Reconnecting",
+  };
+  const NET_WHYS = {
+    stable: "No drops in the last minute",
+    unstable: "Wi-Fi is delivering audio late",
+    reconnecting: "Connection lost, retrying",
+  };
+  const NET_BARS = { stable: 4, unstable: 2, reconnecting: 0 };
+  const NET_RANK = { stable: 0, unstable: 1, reconnecting: 2 };
+
+  function createNetMachineState(nowMs = 0) {
+    return {
+      displayed: "stable",
+      enteredAt: nowMs,
+      changeTimestamps: [],
+      flapHold: false,
+      eventTimestamps: [],
+      lastTroubleAt: null,
+      downSince: null,
+    };
+  }
+
+  // Pure display-state function (no DOM access). Returns next immutable state object.
+  function evaluateNetState(prev, raw, nowMs) {
+    if (!raw.running) {
+      return createNetMachineState(nowMs);
+    }
+
+    const eventCutoff = nowMs - UNSTABLE_ENTER_WINDOW_MS;
+    const events = prev.eventTimestamps.filter((ts) => ts >= eventCutoff);
+    let lastTroubleAt = prev.lastTroubleAt;
+    if (raw.newEvents && raw.newEvents.length > 0) {
+      for (let i = 0; i < raw.newEvents.length; i++) {
+        const ts = raw.newEvents[i];
+        if (ts >= eventCutoff) events.push(ts);
+        if (lastTroubleAt === null || ts > lastTroubleAt) lastTroubleAt = ts;
+      }
+    }
+
+    const isDown = !raw.socketOpen || Boolean(raw.stalled);
+    const downSince = isDown ? (prev.downSince !== null ? prev.downSince : nowMs) : null;
+    const reconnectTriggered = isDown && (nowMs - downSince >= RECONNECT_DEBOUNCE_MS);
+
+    const flapCutoff = nowMs - FLAP_GUARD_WINDOW_MS;
+    const changeTimestamps = prev.changeTimestamps.filter((ts) => ts >= flapCutoff);
+    let flapHold = prev.flapHold || changeTimestamps.length > FLAP_GUARD_CHANGES;
+
+    let candidate;
+    if (reconnectTriggered) {
+      candidate = "reconnecting";
+    } else if (prev.displayed === "reconnecting") {
+      // RECONNECT_RECOVER: show unstable first, then follow normal return rule.
+      candidate = "unstable";
+      lastTroubleAt = nowMs;
+    } else if (events.length >= UNSTABLE_ENTER_COUNT) {
+      candidate = "unstable";
+    } else if (prev.displayed === "unstable") {
+      const requiredClean = flapHold ? FLAP_GUARD_CLEAN_MS : STABLE_RETURN_MS;
+      const cleanFor = lastTroubleAt === null ? requiredClean : (nowMs - lastTroubleAt);
+      candidate = cleanFor >= requiredClean ? "stable" : "unstable";
+    } else {
+      candidate = "stable";
+    }
+
+    if (flapHold && candidate === "stable") {
+      const cleanFor = lastTroubleAt === null ? FLAP_GUARD_CLEAN_MS : (nowMs - lastTroubleAt);
+      if (cleanFor >= FLAP_GUARD_CLEAN_MS) {
+        flapHold = false;
+      } else {
+        candidate = "unstable";
+      }
+    }
+
+    let nextDisplayed = candidate;
+    if (NET_RANK[candidate] < NET_RANK[prev.displayed]) {
+      if (nowMs - prev.enteredAt < MIN_DWELL_MS) {
+        nextDisplayed = prev.displayed;
+      }
+    }
+
+    let enteredAt = prev.enteredAt;
+    if (nextDisplayed !== prev.displayed) {
+      enteredAt = nowMs;
+      changeTimestamps.push(nowMs);
+      if (changeTimestamps.length > FLAP_GUARD_CHANGES) {
+        flapHold = true;
+      }
+      if (prev.displayed === "reconnecting" && nextDisplayed === "unstable") {
+        lastTroubleAt = nowMs;
+      }
+    }
+
+    return {
+      displayed: nextDisplayed,
+      enteredAt,
+      changeTimestamps,
+      flapHold,
+      eventTimestamps: events,
+      lastTroubleAt,
+      downSince,
+    };
+  }
+
+  const tlSegments = [];
+  const tlStates = [];
+  for (let i = 0; i < 30; i++) {
+    const seg = document.createElement("i");
+    seg.dataset.s = "ok";
+    tlEl.appendChild(seg);
+    tlSegments.push(seg);
+    tlStates.push("ok");
+  }
+
+  let prevNet = "";
+  let prevWhy = "";
+  let prevPlaying = false;
+  let prevHeroClass = "stopped";
+  let prevHint = "Tap to listen";
+  let prevLatencyText = "-- ms";
+  let prevBufferText = "-- ms";
+  let prevDropsText = "0";
+
   function showError(msg) {
     errorBanner.textContent = msg;
     errorBanner.classList.add("show");
@@ -24,13 +168,16 @@
     errorBanner.classList.remove("show");
   }
   function setStatus(kind, label) {
-    statusDot.className = `dot ${kind}`;
-    statusText.textContent = label;
+    if (kind === "err") {
+      whyEl.textContent = label;
+    }
   }
 
   if (!window.isSecureContext || !window.crypto || !window.crypto.subtle) {
     startBtn.disabled = true;
-    setStatus("err", "Blocked");
+    document.body.dataset.net = "reconnecting";
+    statusText.textContent = "Blocked";
+    meterBars.forEach((b) => b.classList.remove("on"));
     showError(
       "Insecure context (window.isSecureContext === false). Open Hushcast over HTTPS after trusting the local CA."
     );
@@ -39,15 +186,28 @@
 
   const rawSavedMode = localStorage.getItem("hc_mode") || "auto";
   const savedMode = rawSavedMode === "low_latency" ? "low_150" : rawSavedMode;
+  const validModes = new Set(modeButtons.map((b) => b.dataset.mode));
+  let selectedMode = validModes.has(savedMode) ? savedMode : "auto";
   const savedBg = localStorage.getItem("hc_bg") !== "false";
   const savedWake = localStorage.getItem("hc_wake") !== "false";
   const savedVol = localStorage.getItem("hc_vol") || "100";
-  modeSelect.value = savedMode;
-  if (!modeSelect.value) modeSelect.value = "auto";
+
+  function syncModeChips() {
+    modeButtons.forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.mode === selectedMode));
+    });
+  }
+  function syncVolumeFill(pct) {
+    const pctFill = Math.max(0, Math.min(100, (pct / 150) * 100));
+    volumeSlider.style.setProperty("--p", `${pctFill.toFixed(1)}%`);
+  }
+
+  syncModeChips();
   bgToggle.checked = savedBg;
   wakeToggle.checked = savedWake;
   volumeSlider.value = savedVol;
   volumeVal.textContent = `${savedVol}%`;
+  syncVolumeFill(Number(savedVol));
 
   const DB_NAME = "hushcast_store";
   const STORE_NAME = "session";
@@ -191,11 +351,23 @@
   // --- Audio & Media Session (background playback preserved untouched) ---
   let audioCtx = null;
   let workletNode = null;
+  let analyserNode = null;
+  let analyserBuf = null;
+  let analyserOk = false;
   let gainNode = null;
   let mediaDest = null;
   let decryptWorker = null;
   let ws = null;
   let running = false;
+  let audible = true;
+  let lastAudibleAt = 0;
+  let lastRawDropAt = 0;
+  let pendingRawEvents = [];
+  let rawDropsInWindow = false;
+  let rawDownInWindow = false;
+  let netMachineState = createNetMachineState(0);
+  let pendingNetRaf = 0;
+  let pendingNetTarget = null;
   let wakeLock = null;
 
   let reconnectTimer = null;
@@ -207,13 +379,18 @@
   let currentBufferMs = 0;
   let currentTargetMs = 400;
   let currentUnderruns = 0;
-  let lastUnderrunAt = 0;
   let gaps10s = [];
 
   function resetSessionUnderruns() {
     currentUnderruns = 0;
-    lastUnderrunAt = 0;
-    statDrops.textContent = "0";
+    lastRawDropAt = 0;
+    pendingRawEvents = [];
+    rawDropsInWindow = false;
+    rawDownInWindow = false;
+    if (prevDropsText !== "0") {
+      prevDropsText = "0";
+      statDrops.textContent = "0";
+    }
     if (workletNode) workletNode.port.postMessage({ type: "reset_stats" });
   }
   let smoothedRttMs = null;
@@ -352,7 +529,7 @@
         numberOfOutputs: 1,
         outputChannelCount: [2],
       });
-      workletNode.port.postMessage({ type: "mode", mode: modeSelect.value });
+      workletNode.port.postMessage({ type: "mode", mode: selectedMode });
       workletNode.port.onmessage = (ev) => {
         const msg = ev.data;
         if (!msg) return;
@@ -360,7 +537,10 @@
           currentBufferMs = msg.bufferMs;
           currentTargetMs = msg.targetMs;
           if (msg.underruns > currentUnderruns) {
-            lastUnderrunAt = performance.now();
+            const now = performance.now();
+            lastRawDropAt = now;
+            pendingRawEvents.push(now);
+            rawDropsInWindow = true;
           }
           currentUnderruns = msg.underruns;
         } else if (msg.type === "overflow_drop") {
@@ -369,6 +549,17 @@
       };
 
       workletNode.connect(gainNode);
+      try {
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 256;
+        analyserBuf = new Uint8Array(analyserNode.fftSize);
+        workletNode.connect(analyserNode);
+        analyserOk = true;
+      } catch (_) {
+        analyserNode = null;
+        analyserBuf = null;
+        analyserOk = false;
+      }
       wireOutputRouting();
     }
 
@@ -398,6 +589,10 @@
       } else if (msg.type === "audio_gap") {
         lastPacketAt = performance.now();
         gaps10s.push(msg.gapMs);
+        if (msg.gapMs > Math.max(60, currentTargetMs * 0.8)) {
+          pendingRawEvents.push(lastPacketAt);
+          rawDropsInWindow = true;
+        }
         if (workletNode) workletNode.port.postMessage({ type: "gap", gapMs: msg.gapMs });
       } else if (msg.type === "heartbeat") {
         lastPacketAt = performance.now();
@@ -427,8 +622,7 @@
     pairingToken = null;
     clientId = null;
     resumeSecret = null;
-    startBtn.textContent = "Tap to start";
-    startBtn.classList.remove("active");
+    renderUi();
     setStatus("err", "Re-pair needed");
     showError(message);
   }
@@ -444,6 +638,7 @@
   function scheduleReconnect(immediate = false) {
     if (!running) return;
     if (!disconnectStartedAt) disconnectStartedAt = performance.now();
+    renderUi();
     clearTimeout(reconnectTimer);
     if (immediate) {
       connectWs();
@@ -471,7 +666,7 @@
 
     const opusOk = await checkOpusSupport();
     const codecSub = opusOk ? "codecs.opus-pcm" : "codecs.pcm";
-    const modeSub = `mode.${modeSelect.value || "auto"}`;
+    const modeSub = `mode.${selectedMode || "auto"}`;
 
     reconnectAttempt += 1;
     const elapsedS = disconnectStartedAt ? Math.floor((performance.now() - disconnectStartedAt) / 1000) : 0;
@@ -493,7 +688,7 @@
       reconnectAttempt = 0;
       lastPacketAt = performance.now();
       if (workletNode) workletNode.port.postMessage({ type: "flush" });
-      setStatus("ok", "Connected");
+      renderUi();
     };
 
     ws.onmessage = async (ev) => {
@@ -557,7 +752,167 @@
     return sorted[idx];
   }
 
-  // Update UI at most twice a second (500 ms), changing textContent only.
+  function syncHeroState(displayedNet = prevNet) {
+    if (running !== prevPlaying) {
+      prevPlaying = running;
+      startBtn.innerHTML = running ? EQ_HTML : PLAY_SVG;
+    }
+    const heroClass = !running
+      ? "stopped"
+      : (displayedNet === "reconnecting" ? "reconnecting" : (audible ? "live" : "idle"));
+    if (heroClass !== prevHeroClass) {
+      prevHeroClass = heroClass;
+      appEl.classList.toggle("live", heroClass === "live");
+      appEl.classList.toggle("idle", heroClass === "idle");
+    }
+  }
+
+  function syncHint(now = performance.now(), displayedNet = prevNet) {
+    let hintText = "Tap to listen";
+    if (displayedNet === "reconnecting") {
+      const elapsedS = disconnectStartedAt > 0 ? Math.floor((now - disconnectStartedAt) / 1000) : 0;
+      const graceLeft = Math.max(0, GRACE_PERIOD_S - elapsedS);
+      hintText = `Waiting for your PC… ${graceLeft} s left`;
+    } else if (running) {
+      hintText = audible ? "Tap to stop" : "No sound · tap to stop";
+    }
+    if (hintText !== prevHint) {
+      prevHint = hintText;
+      hintEl.textContent = hintText;
+    }
+  }
+
+  function computeWhyText(now, displayedNet) {
+    if (displayedNet === "reconnecting") return NET_WHYS.reconnecting;
+    if (displayedNet === "unstable") return NET_WHYS.unstable;
+    if (lastRawDropAt > 0 && now - lastRawDropAt < 60000) {
+      return "Drop in the last minute";
+    }
+    return NET_WHYS.stable;
+  }
+
+  function syncWhy(now = performance.now(), displayedNet = prevNet) {
+    const whyText = computeWhyText(now, displayedNet);
+    if (whyText !== prevWhy) {
+      prevWhy = whyText;
+      whyEl.textContent = whyText;
+    }
+  }
+
+  function scheduleNetRender(nextNet) {
+    pendingNetTarget = nextNet;
+    if (pendingNetRaf) return;
+    pendingNetRaf = requestAnimationFrame(() => {
+      pendingNetRaf = 0;
+      const net = pendingNetTarget;
+      const now = performance.now();
+      if (net !== prevNet) {
+        const wasReconnecting = prevNet === "reconnecting";
+        prevNet = net;
+        document.body.dataset.net = net;
+        statusText.textContent = NET_LABELS[net];
+        const lit = NET_BARS[net];
+        meterBars.forEach((b, i) => b.classList.toggle("on", i < lit));
+        if (wasReconnecting || net === "reconnecting") {
+          syncHeroState(net);
+        }
+        syncHint(now, net);
+      }
+      syncWhy(now, net);
+    });
+  }
+
+  function evaluateAndScheduleNet(now = performance.now()) {
+    const socketOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
+    const stalled = Boolean(running && socketOpen && lastPacketAt > 0 && now - lastPacketAt > 5000);
+    if (running && (!socketOpen || stalled)) {
+      rawDownInWindow = true;
+    }
+    const events = pendingRawEvents;
+    pendingRawEvents = [];
+    netMachineState = evaluateNetState(netMachineState, {
+      running,
+      socketOpen,
+      stalled,
+      newEvents: events,
+    }, now);
+    if (netMachineState.displayed !== prevNet) {
+      scheduleNetRender(netMachineState.displayed);
+    }
+    return netMachineState.displayed;
+  }
+
+  function renderUi(now = performance.now()) {
+    const net = evaluateAndScheduleNet(now);
+    syncHeroState(net);
+    syncHint(now, net);
+    syncWhy(now, net);
+  }
+
+  // Client-side sound detection (~10 Hz) with 300 ms silence hysteresis.
+  setInterval(() => {
+    if (!running || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
+    if (!analyserOk || !analyserNode || !analyserBuf) {
+      if (!audible) {
+        audible = true;
+        syncHeroState();
+        syncHint(now);
+      }
+      return;
+    }
+    try {
+      analyserNode.getByteTimeDomainData(analyserBuf);
+      let peak = 0;
+      for (let i = 0; i < analyserBuf.length; i++) {
+        const d = Math.abs(analyserBuf[i] - 128) / 128;
+        if (d > peak) peak = d;
+      }
+      if (peak > 0.004) {
+        lastAudibleAt = now;
+        if (!audible) {
+          audible = true;
+          syncHeroState();
+          syncHint(now);
+        }
+      } else if (audible && now - lastAudibleAt >= 300) {
+        audible = false;
+        syncHeroState();
+        syncHint(now);
+      }
+    } catch (_) {
+      analyserOk = false;
+      if (!audible) {
+        audible = true;
+        syncHeroState();
+        syncHint(now);
+      }
+    }
+  }, 100);
+
+  // Health timeline: 30 segments, 1 appended every 2 seconds showing RAW truth.
+  setInterval(() => {
+    if (!running) return;
+    const socketOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
+    let segState = "ok";
+    if (!socketOpen || rawDownInWindow) {
+      segState = "bad";
+    } else if (rawDropsInWindow) {
+      segState = "warn";
+    }
+    rawDropsInWindow = false;
+    rawDownInWindow = false;
+
+    tlStates.shift();
+    tlStates.push(segState);
+    for (let i = 0; i < 30; i++) {
+      if (tlSegments[i].dataset.s !== tlStates[i]) {
+        tlSegments[i].dataset.s = tlStates[i];
+      }
+    }
+  }, 2000);
+
+  // Update UI at most twice a second (500 ms), changing textContent only when changed.
   setInterval(() => {
     if (!running) return;
     const now = performance.now();
@@ -565,10 +920,15 @@
     if (ws && ws.readyState === WebSocket.OPEN && lastPacketAt > 0 && now - lastPacketAt > 5000) {
       try { ws.close(); } catch (_) {}
       scheduleReconnect(true);
+      renderUi(now);
       return;
     }
 
-    statBuffer.textContent = `${Math.round(currentBufferMs)} ms`;
+    const bufText = `${Math.round(currentBufferMs)} ms`;
+    if (bufText !== prevBufferText) {
+      prevBufferText = bufText;
+      statBuffer.textContent = bufText;
+    }
     const estMs = estimateLatencyMs({
       rttMs: smoothedRttMs || 0,
       targetBufferMs: currentTargetMs,
@@ -576,22 +936,18 @@
       audioOutputLatencyMs,
       captureBufferMs,
     });
-    statLatency.textContent = `${estMs} ms`;
-
-    if (currentUnderruns === 0) {
-      statDrops.textContent = "0";
-    } else {
-      const agoS = lastUnderrunAt > 0 ? Math.floor((now - lastUnderrunAt) / 1000) : 0;
-      statDrops.textContent = `${currentUnderruns} (${agoS}s)`;
+    const latText = `${estMs} ms`;
+    if (latText !== prevLatencyText) {
+      prevLatencyText = latText;
+      statLatency.textContent = latText;
+    }
+    const dropText = String(currentUnderruns);
+    if (dropText !== prevDropsText) {
+      prevDropsText = dropText;
+      statDrops.textContent = dropText;
     }
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      if (lastAudioAt > 0 && now - lastAudioAt > 3000) {
-        setStatus("ok", "Waiting for audio");
-      } else {
-        setStatus("ok", "Connected");
-      }
-    }
+    renderUi(now);
   }, 500);
 
   // 10s aggregated stats report
@@ -632,17 +988,23 @@
   volumeSlider.addEventListener("input", () => {
     const pct = Number(volumeSlider.value);
     volumeVal.textContent = `${pct}%`;
+    syncVolumeFill(pct);
     localStorage.setItem("hc_vol", String(pct));
     if (gainNode && audioCtx) gainNode.gain.setTargetAtTime(pct / 100, audioCtx.currentTime, 0.015);
   });
 
-  modeSelect.addEventListener("change", () => {
-    const mode = modeSelect.value;
-    localStorage.setItem("hc_mode", mode);
-    if (workletNode) workletNode.port.postMessage({ type: "mode", mode });
-    if (decryptWorker && ws && ws.readyState === WebSocket.OPEN) {
-      decryptWorker.postMessage({ type: "encrypt_mode", mode });
-    }
+  modeButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.mode;
+      if (!mode || mode === selectedMode) return;
+      selectedMode = mode;
+      syncModeChips();
+      localStorage.setItem("hc_mode", mode);
+      if (workletNode) workletNode.port.postMessage({ type: "mode", mode });
+      if (decryptWorker && ws && ws.readyState === WebSocket.OPEN) {
+        decryptWorker.postMessage({ type: "encrypt_mode", mode });
+      }
+    });
   });
 
   bgToggle.addEventListener("change", () => {
@@ -663,6 +1025,8 @@
     }
   });
 
+  renderUi();
+
   startBtn.addEventListener("click", async () => {
     if (running) {
       running = false;
@@ -674,9 +1038,7 @@
       if (audioCtx && audioCtx.state === "running") await audioCtx.suspend();
       if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
       resetSessionUnderruns();
-      startBtn.textContent = "Tap to start";
-      startBtn.classList.remove("active");
-      setStatus("", "Stopped");
+      renderUi();
       return;
     }
 
@@ -693,8 +1055,9 @@
       await initAudio();
       resetSessionUnderruns();
       running = true;
-      startBtn.textContent = "Tap to stop";
-      startBtn.classList.add("active");
+      audible = true;
+      lastAudibleAt = performance.now();
+      renderUi();
       setupMediaSession();
       requestWakeLock();
       connectWs();
