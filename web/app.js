@@ -1,5 +1,11 @@
 (() => {
   const appEl = document.getElementById("app");
+  const pairView = document.getElementById("pair-view");
+  const playerView = document.getElementById("player-view");
+  const pairForm = document.getElementById("pair-form");
+  const pinInput = document.getElementById("pin-input");
+  const pairBtn = document.getElementById("pair-btn");
+  const pairError = document.getElementById("pair-error");
   const startBtn = document.getElementById("start-btn");
   const statusText = document.getElementById("status-text");
   const meterBars = Array.from(document.getElementById("meter").children);
@@ -185,7 +191,10 @@
   }
 
   const rawSavedMode = localStorage.getItem("hc_mode") || "auto";
-  const savedMode = rawSavedMode === "low_latency" ? "low_150" : rawSavedMode;
+  let savedMode =
+    rawSavedMode === "low_latency" ? "low_150" :
+    rawSavedMode === "very_low_80" ? "min_40" :
+    rawSavedMode;
   const validModes = new Set(modeButtons.map((b) => b.dataset.mode));
   let selectedMode = validModes.has(savedMode) ? savedMode : "auto";
   const savedBg = localStorage.getItem("hc_bg") !== "false";
@@ -200,6 +209,27 @@
   function syncVolumeFill(pct) {
     const pctFill = Math.max(0, Math.min(100, (pct / 150) * 100));
     volumeSlider.style.setProperty("--p", `${pctFill.toFixed(1)}%`);
+  }
+
+  function applyRemoteVolume(pct, muted) {
+    if (typeof pct === "number" && Number.isFinite(pct)) {
+      const clamped = Math.max(0, Math.min(150, Math.round(pct)));
+      volumeSlider.value = String(clamped);
+      volumeVal.textContent = `${clamped}%`;
+      syncVolumeFill(clamped);
+      localStorage.setItem("hc_vol", String(clamped));
+    }
+    pcMuted = Boolean(muted);
+    const pctNow = Number(volumeSlider.value);
+    if (gainNode && audioCtx) {
+      gainNode.gain.setTargetAtTime(pcMuted ? 0 : pctNow / 100, audioCtx.currentTime, 0.015);
+    }
+  }
+
+  function setModeLock(locked) {
+    modeLocked = Boolean(locked);
+    modeButtons.forEach((btn) => { btn.disabled = modeLocked; });
+    modeSelect.classList.toggle("locked", modeLocked);
   }
 
   syncModeChips();
@@ -290,62 +320,71 @@
   }
 
   let sessionCryptoKey = null;
-  let pairingToken = null;
   let clientId = null;
   let resumeSecret = null;
 
-  async function loadOrImportCredentials() {
-    const hash = location.hash ? location.hash.slice(1) : "";
-    if (hash) {
-      const params = new URLSearchParams(hash);
-      const k = params.get("k");
-      const t = params.get("t");
-      history.replaceState(null, "", "/");
-      if (k && t) {
-        const rawKey = base64UrlToBytes(k);
-        sessionCryptoKey = await crypto.subtle.importKey(
-          "raw",
-          rawKey,
-          { name: "AES-GCM" },
-          false,
-          ["encrypt", "decrypt"]
-        );
-        pairingToken = t;
-        clientId = null;
-        resumeSecret = null;
-        const ok = await idbPut("cryptoKey", sessionCryptoKey);
-        await idbPut("pairingToken", pairingToken);
-        await idbPut("clientId", null);
-        await idbPut("resumeSecret", null);
-        if (!ok) {
-          sessionStorage.setItem("hc_k", k);
-          sessionStorage.setItem("hc_t", t);
-        }
-        return true;
-      }
-    }
+  function showPairView(msg = "") {
+    pairView.hidden = false;
+    playerView.hidden = true;
+    pairError.textContent = msg;
+  }
 
+  function showPlayerView() {
+    pairView.hidden = true;
+    playerView.hidden = false;
+    pairError.textContent = "";
+    clearError();
+  }
+
+  function detectDeviceName() {
+    const ua = navigator.userAgent || "";
+    if (/iPhone/i.test(ua)) return "iPhone";
+    if (/iPad/i.test(ua)) return "iPad";
+    if (/Mac/i.test(ua)) return "Mac";
+    if (/Android/i.test(ua)) return "Android";
+    return "Browser";
+  }
+
+  async function importSessionKeyB64(b64) {
+    const rawKey = base64ToBytes(b64);
+    return crypto.subtle.importKey(
+      "raw",
+      rawKey,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  }
+
+  async function loadStoredCredentials() {
     sessionCryptoKey = await idbGet("cryptoKey");
-    pairingToken = await idbGet("pairingToken");
     clientId = await idbGet("clientId");
     resumeSecret = await idbGet("resumeSecret");
 
-    if (!sessionCryptoKey) {
-      const k = sessionStorage.getItem("hc_k");
-      if (k) {
-        sessionCryptoKey = await crypto.subtle.importKey(
-          "raw",
-          base64UrlToBytes(k),
-          { name: "AES-GCM" },
-          false,
-          ["encrypt", "decrypt"]
-        );
-        pairingToken = sessionStorage.getItem("hc_t");
-        clientId = sessionStorage.getItem("hc_cid");
-        resumeSecret = sessionStorage.getItem("hc_res");
-      }
+    if (!clientId || !resumeSecret) {
+      clientId = sessionStorage.getItem("hc_cid");
+      resumeSecret = sessionStorage.getItem("hc_res");
     }
-    return Boolean(sessionCryptoKey && (resumeSecret || pairingToken));
+    if (!clientId || !resumeSecret) {
+      return false;
+    }
+    try {
+      const resp = await fetch("/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientId, deviceToken: resumeSecret }),
+      });
+      if (resp.status === 401) {
+        await clearStoredSession();
+        sessionCryptoKey = null;
+        clientId = null;
+        resumeSecret = null;
+        return false;
+      }
+    } catch (_) {
+      // Network offline: keep stored credentials so reconnect can proceed when back online.
+    }
+    return true;
   }
 
   // --- Audio & Media Session (background playback preserved untouched) ---
@@ -375,6 +414,9 @@
   let disconnectStartedAt = 0;
   let lastPacketAt = 0;
   let lastAudioAt = 0;
+  let pcMuted = false;
+  let modeLocked = false;
+  let forcedHoldUntil = 0;
 
   let currentBufferMs = 0;
   let currentTargetMs = 400;
@@ -512,7 +554,7 @@
       };
 
       gainNode = audioCtx.createGain();
-      gainNode.gain.value = Number(volumeSlider.value) / 100;
+      gainNode.gain.value = pcMuted ? 0 : Number(volumeSlider.value) / 100;
 
       const baseLatMs = typeof audioCtx.baseLatency === "number" ? audioCtx.baseLatency * 1000 : null;
       const outLatMs = typeof audioCtx.outputLatency === "number" && audioCtx.outputLatency > 0
@@ -608,7 +650,10 @@
         sessionCryptoKey = msg.key;
         await idbPut("cryptoKey", sessionCryptoKey);
       } else if (msg.type === "decrypt_error") {
-        await handleRevoked("Re-pair needed, scan the QR again (key invalid or rotated).");
+        // Never wipe persistent device pairing on a transient decrypt/key-sync error; reconnect for a fresh hello.
+        console.warn("[Hushcast] Decrypt error; reconnecting for fresh session key");
+        if (ws) try { ws.close(); } catch (_) {}
+        scheduleReconnect(true);
       }
     };
   }
@@ -617,14 +662,16 @@
     running = false;
     clearTimeout(reconnectTimer);
     if (ws) try { ws.close(); } catch (_) {}
+    if (bgAudioEl) bgAudioEl.pause();
+    if (audioCtx && audioCtx.state === "running") {
+      try { await audioCtx.suspend(); } catch (_) {}
+    }
     await clearStoredSession();
     sessionCryptoKey = null;
-    pairingToken = null;
     clientId = null;
     resumeSecret = null;
     renderUi();
-    setStatus("err", "Re-pair needed");
-    showError(message);
+    showPairView(message);
   }
 
   async function checkOpusSupport() {
@@ -644,6 +691,11 @@
       connectWs();
       return;
     }
+    const holdLeft = forcedHoldUntil - performance.now();
+    if (holdLeft > 0) {
+      reconnectTimer = setTimeout(connectWs, holdLeft + 50);
+      return;
+    }
     const base = Math.min(5000, 250 * Math.pow(1.6, Math.min(reconnectAttempt, 10)));
     const jitter = Math.random() * 250;
     reconnectTimer = setTimeout(connectWs, base + jitter);
@@ -654,13 +706,10 @@
     const cred =
       clientId && resumeSecret
         ? `resume.${clientId}.${resumeSecret}`
-        : pairingToken
-          ? `token.${pairingToken}`
-          : null;
+        : null;
 
     if (!cred) {
-      setStatus("err", "Re-pair needed");
-      showError("Re-pair needed, scan the QR again.");
+      await handleRevoked("Device not paired. Enter the 6-digit PIN from your PC.");
       return;
     }
 
@@ -673,10 +722,16 @@
     setStatus("warn", disconnectStartedAt ? `Reconnecting (#${reconnectAttempt}, ${elapsedS}s)` : "Connecting...");
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    let wsOpened = false;
+    let helloReady = false;
+    const pendingFrames = [];
     ws = new WebSocket(`${proto}//${location.host}/ws`, ["hushcast-v1", codecSub, modeSub, cred]);
     ws.binaryType = "arraybuffer";
 
     ws.onopen = () => {
+      wsOpened = true;
+      helloReady = false;
+      pendingFrames.length = 0;
       clearError();
       if (disconnectStartedAt) {
         const recS = ((performance.now() - disconnectStartedAt) / 1000).toFixed(1);
@@ -699,18 +754,17 @@
           if (msg.type === "hello") {
             if (typeof msg.captureBufferMs === "number") captureBufferMs = msg.captureBufferMs;
             codecLatencyMs = msg.codecId === 1 ? 20 : 26;
-            if (msg.clientId && msg.resumeSecret) {
-              clientId = msg.clientId;
-              resumeSecret = msg.resumeSecret;
-              pairingToken = null;
-              await idbPut("clientId", clientId);
-              await idbPut("resumeSecret", resumeSecret);
-              await idbPut("pairingToken", null);
-              try {
-                sessionStorage.setItem("hc_cid", clientId);
-                sessionStorage.setItem("hc_res", resumeSecret);
-                sessionStorage.removeItem("hc_t");
-              } catch (_) {}
+            if (typeof msg.bufferMode === "string" && validModes.has(msg.bufferMode)) {
+              selectedMode = msg.bufferMode;
+              localStorage.setItem("hc_mode", selectedMode);
+              syncModeChips();
+              if (workletNode) workletNode.port.postMessage({ type: "mode", mode: selectedMode });
+            }
+            if (typeof msg.lockBufferMode === "boolean") setModeLock(msg.lockBufferMode);
+            applyRemoteVolume(msg.volumePct, msg.muted);
+            if (msg.sessionKey) {
+              sessionCryptoKey = await importSessionKeyB64(msg.sessionKey);
+              idbPut("cryptoKey", sessionCryptoKey).catch(() => {});
             }
             if (decryptWorker && sessionCryptoKey && msg.noncePrefix) {
               decryptWorker.postMessage({
@@ -719,24 +773,60 @@
                 noncePrefix: base64ToBytes(msg.noncePrefix),
                 streamId: msg.streamId || 0,
               });
+              helloReady = true;
+              while (pendingFrames.length > 0) {
+                const buf = pendingFrames.shift();
+                decryptWorker.postMessage({ type: "frame", buffer: buf }, [buf]);
+              }
             }
           } else if (msg.type === "kicked") {
-            await handleRevoked("Re-pair needed, scan the QR again (disconnected by host).");
+            await handleRevoked("Device was revoked by PC. Enter a new PIN to pair again.");
+          } else if (msg.type === "volume") {
+            applyRemoteVolume(msg.pct, msg.muted);
+          } else if (msg.type === "mode") {
+            if (typeof msg.lock === "boolean") setModeLock(msg.lock);
+            if (typeof msg.mode === "string" && validModes.has(msg.mode)) {
+              selectedMode = msg.mode;
+              localStorage.setItem("hc_mode", selectedMode);
+              syncModeChips();
+              if (workletNode) workletNode.port.postMessage({ type: "mode", mode: selectedMode });
+            }
+          } else if (msg.type === "disconnect") {
+            const holdS = Math.max(0, Number(msg.holdSecs) || 0);
+            forcedHoldUntil = performance.now() + holdS * 1000;
+            setStatus("warn", `Disconnected from PC (${holdS}s)`);
           }
         } catch (_) {}
         return;
       }
 
       if (decryptWorker) {
-        decryptWorker.postMessage({ type: "frame", buffer: ev.data }, [ev.data]);
+        if (!helloReady) {
+          pendingFrames.push(ev.data);
+        } else {
+          decryptWorker.postMessage({ type: "frame", buffer: ev.data }, [ev.data]);
+        }
       }
     };
 
-    ws.onclose = (ev) => {
+    ws.onclose = async (ev) => {
       if (!running) return;
       if (ev.reason && ev.reason.includes("AUTH_RESUME_REVOKED")) {
-        handleRevoked("Re-pair needed, scan the QR again (session expired).");
+        handleRevoked("Device was revoked by PC. Enter a new PIN to pair again.");
         return;
+      }
+      if (!wsOpened && clientId && resumeSecret) {
+        try {
+          const resp = await fetch("/auth/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ clientId, deviceToken: resumeSecret }),
+          });
+          if (resp.status === 401) {
+            handleRevoked("Device not paired or was revoked. Enter a new PIN.");
+            return;
+          }
+        } catch (_) {}
       }
       scheduleReconnect(false);
     };
@@ -990,13 +1080,13 @@
     volumeVal.textContent = `${pct}%`;
     syncVolumeFill(pct);
     localStorage.setItem("hc_vol", String(pct));
-    if (gainNode && audioCtx) gainNode.gain.setTargetAtTime(pct / 100, audioCtx.currentTime, 0.015);
+    if (gainNode && audioCtx) gainNode.gain.setTargetAtTime(pcMuted ? 0 : pct / 100, audioCtx.currentTime, 0.015);
   });
 
   modeButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.mode;
-      if (!mode || mode === selectedMode) return;
+      if (!mode || mode === selectedMode || modeLocked) return;
       selectedMode = mode;
       syncModeChips();
       localStorage.setItem("hc_mode", mode);
@@ -1018,10 +1108,59 @@
     else if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   });
 
-  loadOrImportCredentials().then((ok) => {
-    if (!ok) {
-      setStatus("err", "Re-pair needed");
-      showError("Re-pair needed, scan the QR again.");
+  pinInput.addEventListener("input", () => {
+    pinInput.value = pinInput.value.replace(/\D/g, "").slice(0, 6);
+  });
+
+  pairForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const pin = pinInput.value.replace(/\D/g, "");
+    if (pin.length !== 6) {
+      pairError.textContent = "Enter the 6-digit PIN shown on your PC.";
+      return;
+    }
+    pairBtn.disabled = true;
+    pairError.textContent = "";
+    try {
+      const resp = await fetch("/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin, deviceName: detectDeviceName() }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        pairError.textContent = data.message || "Pairing failed.";
+        if (data.code === "PAIR_PIN_LOCKED" || data.code === "PAIR_CLOSED") {
+          pinInput.value = "";
+        }
+        return;
+      }
+      clientId = data.clientId;
+      resumeSecret = data.deviceToken;
+      sessionCryptoKey = await importSessionKeyB64(data.sessionKey);
+      const ok = await idbPut("cryptoKey", sessionCryptoKey);
+      await idbPut("clientId", clientId);
+      await idbPut("resumeSecret", resumeSecret);
+      if (!ok) {
+        try {
+          sessionStorage.setItem("hc_cid", clientId);
+          sessionStorage.setItem("hc_res", resumeSecret);
+        } catch (_) {}
+      }
+      pinInput.value = "";
+      showPlayerView();
+    } catch (_) {
+      pairError.textContent = "Network error while pairing. Check Wi-Fi and try again.";
+    } finally {
+      pairBtn.disabled = false;
+    }
+  });
+
+  loadStoredCredentials().then((ok) => {
+    if (ok) {
+      showPlayerView();
+    } else {
+      showPairView();
     }
   });
 
@@ -1042,11 +1181,10 @@
       return;
     }
 
-    if (!sessionCryptoKey) {
-      const ok = await loadOrImportCredentials();
+    if (!clientId || !resumeSecret) {
+      const ok = await loadStoredCredentials();
       if (!ok) {
-        setStatus("err", "Re-pair needed");
-        showError("Re-pair needed, scan the QR again.");
+        showPairView("Enter the 6-digit PIN from your PC.");
         return;
       }
     }

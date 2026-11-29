@@ -1,11 +1,16 @@
+use serde::{Deserialize, Serialize};
+
 /// Pure jitter-buffer target controller and latency estimator (mirrors `web/worklet-processor.js`
 /// and `web/app.js` rules so the state machine can be unit-tested deterministically without a browser).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JitterMode {
+    #[serde(rename = "auto")]
     Auto,
+    #[serde(rename = "stable")]
     Stable,
+    #[serde(rename = "low_150")]
     Low150,
-    VeryLow80,
+    #[serde(rename = "min_40", alias = "very_low_80")]
     Min40,
 }
 
@@ -16,7 +21,8 @@ impl JitterMode {
             "auto" => Some(Self::Auto),
             "stable" => Some(Self::Stable),
             "low_150" | "low_latency" => Some(Self::Low150),
-            "very_low_80" => Some(Self::VeryLow80),
+            // Legacy 80 ms mode from older clients/config -> Low latency (40 ms).
+            "very_low_80" => Some(Self::Min40),
             "min_40" => Some(Self::Min40),
             _ => None,
         }
@@ -27,7 +33,6 @@ impl JitterMode {
             Self::Auto => "auto",
             Self::Stable => "stable",
             Self::Low150 => "low_150",
-            Self::VeryLow80 => "very_low_80",
             Self::Min40 => "min_40",
         }
     }
@@ -37,7 +42,6 @@ impl JitterMode {
         match self {
             Self::Auto | Self::Stable => 1000,
             Self::Low150 => 250,
-            Self::VeryLow80 => 150,
             Self::Min40 => 100,
         }
     }
@@ -48,7 +52,7 @@ impl JitterMode {
     }
 
     pub fn is_fixed_low(self) -> bool {
-        matches!(self, Self::Low150 | Self::VeryLow80 | Self::Min40)
+        matches!(self, Self::Low150 | Self::Min40)
     }
 
     pub fn initial_target_ms(self) -> u32 {
@@ -56,7 +60,6 @@ impl JitterMode {
             Self::Auto => 400,
             Self::Stable => 400,
             Self::Low150 => 150,
-            Self::VeryLow80 => 80,
             Self::Min40 => 40,
         }
     }
@@ -130,7 +133,6 @@ impl JitterController {
             JitterMode::Auto => 60,
             JitterMode::Stable => 400,
             JitterMode::Low150 => 150,
-            JitterMode::VeryLow80 => 80,
             JitterMode::Min40 => 40,
         };
         let next = desired.clamp(floor, 1500);
@@ -230,7 +232,6 @@ mod tests {
 
         for (mode, expected) in [
             (JitterMode::Low150, 150),
-            (JitterMode::VeryLow80, 80),
             (JitterMode::Min40, 40),
         ] {
             let mut jc = JitterController::new(mode);
@@ -247,9 +248,8 @@ mod tests {
     #[test]
     fn fixed_low_modes_reprime_only_to_mode_target_after_underrun() {
         for (mode, frames_needed) in [
-            (JitterMode::Min40, 2),     // 2 * 20 ms = 40 ms
-            (JitterMode::VeryLow80, 4), // 4 * 20 ms = 80 ms
-            (JitterMode::Low150, 8),    // 8 * 20 ms = 160 ms >= 150 ms
+            (JitterMode::Min40, 2),  // 2 * 20 ms = 40 ms
+            (JitterMode::Low150, 8), // 8 * 20 ms = 160 ms >= 150 ms
         ] {
             let mut jc = JitterController::new(mode);
             jc.trigger_underrun(10_000);
@@ -271,5 +271,38 @@ mod tests {
         assert_eq!(estimate_latency_ms(10.0, 40.0, 26.0, 12.0, 30.0), 113);
         // 0ms RTT + 80ms buffer + 26ms Opus + 0ms audio out + 30ms capture = 136ms
         assert_eq!(estimate_latency_ms(0.0, 80.0, 26.0, 0.0, 30.0), 136);
+    }
+
+    #[test]
+    fn serde_roundtrip_uses_wire_names() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Wrapper {
+            mode: JitterMode,
+        }
+        for mode in [
+            JitterMode::Auto,
+            JitterMode::Stable,
+            JitterMode::Low150,
+            JitterMode::Min40,
+        ] {
+            let text = toml::to_string(&Wrapper { mode }).unwrap();
+            assert!(text.contains(mode.as_wire_str()), "unexpected serde name: {text}");
+            let parsed: Wrapper = toml::from_str(&text).unwrap();
+            assert_eq!(parsed.mode, mode);
+        }
+    }
+
+    #[test]
+    fn legacy_80ms_maps_to_low_latency() {
+        #[derive(serde::Deserialize)]
+        struct AliasWrapper {
+            mode: JitterMode,
+        }
+        assert_eq!(
+            JitterMode::from_wire_str("very_low_80"),
+            Some(JitterMode::Min40)
+        );
+        let parsed: AliasWrapper = toml::from_str("mode = \"very_low_80\"").unwrap();
+        assert_eq!(parsed.mode, JitterMode::Min40);
     }
 }

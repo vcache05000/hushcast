@@ -18,6 +18,16 @@ struct CaHttpState {
 /// Optional one-time plain HTTP server on a separate port solely to download
 /// the local Root CA (.crt or .mobileconfig) for iPhone onboarding.
 pub async fn run_ca_http_server(addr: SocketAddr, tls: &TlsMaterial) -> Result<()> {
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    run_ca_http_server_with_shutdown(addr, tls, rx).await
+}
+
+/// Same as `run_ca_http_server`, but stops gracefully when `shutdown_rx` resolves.
+pub async fn run_ca_http_server_with_shutdown(
+    addr: SocketAddr,
+    tls: &TlsMaterial,
+    shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
     let state = CaHttpState {
         ca_der: tls.ca_cert_der.clone(),
         mobileconfig: tls.mobileconfig_xml.clone(),
@@ -35,6 +45,9 @@ pub async fn run_ca_http_server(addr: SocketAddr, tls: &TlsMaterial) -> Result<(
         .await
         .context("failed to bind CA HTTP server")?;
     axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
         .await
         .context("CA HTTP server exited with error")
 }

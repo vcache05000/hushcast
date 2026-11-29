@@ -1,24 +1,27 @@
 pub mod ca_http;
 pub mod ws;
 
-use crate::auth::pairing::PairingManager;
-use crate::config::CodecKind;
+use crate::audio::jitter::JitterMode;
+use crate::auth::pairing::{PairingManager, PinError};
 use crate::crypto::certs::TlsMaterial;
 use crate::crypto::e2e::SessionCrypto;
 use anyhow::{anyhow, Context, Result};
 use axum::body::Body;
-use axum::http::{header, HeaderValue, Request, Response, StatusCode};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
-use axum::routing::get;
-use axum::Router;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use axum_server::accept::Accept;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine};
 use bytes::Bytes;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde::Deserialize;
 use std::io::BufReader;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, watch};
@@ -52,18 +55,38 @@ pub struct SimConfig {
     pub stall_ms: u64,
 }
 
+/// Runtime control broadcast from the engine to connected phones.
+///
+/// Sent as plaintext JSON text frames over the already TLS-protected socket
+/// (no audio content or secrets).
+#[derive(Debug, Clone)]
+pub enum ServerControl {
+    /// PC volume/mute changed; phones apply it to their output gain.
+    Volume { pct: u8, muted: bool },
+    /// Force a buffer mode (and optionally the phone-side lock) on connected phones.
+    Mode {
+        mode: Option<JitterMode>,
+        lock: bool,
+    },
+    /// Ask phones to drop and temporarily stay away (`hold_secs`), staying paired.
+    Disconnect { target: Option<String>, hold_secs: u64 },
+    /// Ask phones to reconnect so they renegotiate the codec.
+    Reconnect { target: Option<String> },
+}
+
 /// Shared server state for HTTPS/WSS streaming, auth, measurement logging, and E2E metadata.
 #[derive(Clone)]
 pub struct ServerState {
-    pub opus_tx: broadcast::Sender<Arc<Bytes>>,
-    pub pcm_tx: broadcast::Sender<Arc<Bytes>>,
+    pub opus_tx: broadcast::Sender<Bytes>,
+    pub pcm_tx: broadcast::Sender<Bytes>,
     pub opus_subs: Arc<AtomicUsize>,
     pub pcm_subs: Arc<AtomicUsize>,
-    pub preferred_codec: CodecKind,
+    pub preferred_codec: Arc<AtomicU8>,
     pub active_clients: Arc<AtomicUsize>,
     pub max_clients: usize,
     pub pairing: Arc<Mutex<PairingManager>>,
     pub session_crypto: Arc<Mutex<SessionCrypto>>,
+    pub force_rekey: Arc<AtomicBool>,
     pub kick_rx: watch::Receiver<u64>,
     pub nonce_prefix: Arc<Mutex<[u8; 4]>>,
     pub allowed_origins: Arc<Vec<String>>,
@@ -71,6 +94,13 @@ pub struct ServerState {
     pub capture_buffer_ms: u16,
     pub metrics: Arc<ServerMetrics>,
     pub sim: SimConfig,
+    /// Broadcast channel for live volume/mode/disconnect/reconnect control.
+    pub control_tx: broadcast::Sender<ServerControl>,
+    pub volume_pct: Arc<AtomicU8>,
+    pub muted: Arc<AtomicBool>,
+    /// `None` = phones keep their own saved buffer mode.
+    pub default_mode: Arc<Mutex<Option<JitterMode>>>,
+    pub lock_mode: Arc<AtomicBool>,
 }
 
 /// Acceptor wrapper that sets TCP_NODELAY on every incoming socket before TLS handshake.
@@ -127,6 +157,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/decrypt-worker.js", get(serve_decrypt_worker_js))
         .route("/worklet-processor.js", get(serve_worklet_js))
         .route("/artwork.svg", get(serve_artwork_svg))
+        .route("/pair", post(pair_handler))
+        .route("/auth/verify", post(verify_handler))
         .route("/ws", get(ws::ws_handler))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -138,6 +170,16 @@ pub async fn run_https_server(
     tls: &TlsMaterial,
     state: ServerState,
 ) -> Result<()> {
+    run_https_server_with_handle(addr, tls, state, axum_server::Handle::new()).await
+}
+
+/// Start the HTTPS/WSS server on `addr` with a controllable `axum_server::Handle` for graceful shutdown.
+pub async fn run_https_server_with_handle(
+    addr: SocketAddr,
+    tls: &TlsMaterial,
+    state: ServerState,
+    handle: axum_server::Handle,
+) -> Result<()> {
     let rustls_cfg = build_tls_config(tls)?;
     let acceptor = NoDelayRustlsAcceptor {
         inner: RustlsAcceptor::new(rustls_cfg),
@@ -147,10 +189,105 @@ pub async fn run_https_server(
 
     info!(%addr, "HTTPS/WSS server listening (TLS 1.3 only, TCP_NODELAY)");
     axum_server::bind(addr)
+        .handle(handle)
         .acceptor(acceptor)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("HTTPS server exited with error")
+}
+
+#[derive(Deserialize)]
+struct PairRequest {
+    pin: String,
+    #[serde(rename = "deviceName", default)]
+    device_name: String,
+}
+
+async fn pair_handler(
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<ServerState>,
+    Json(body): Json<PairRequest>,
+) -> impl IntoResponse {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !state.allowed_origins.iter().any(|allowed| allowed == origin) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "PAIR_ORIGIN_REJECTED",
+                "message": "Invalid Origin"
+            })),
+        )
+            .into_response();
+    }
+
+    let result = state
+        .pairing
+        .lock()
+        .unwrap()
+        .pair_with_pin(peer.ip(), &body.pin, &body.device_name);
+
+    match result {
+        Ok(creds) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "clientId": creds.client_id,
+                "deviceToken": creds.device_token,
+                "sessionKey": BASE64_STD.encode(creds.session_key),
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            let status = match err {
+                PinError::PairingClosed | PinError::InvalidPin { .. } | PinError::PinInvalidated => {
+                    StatusCode::UNAUTHORIZED
+                }
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "code": err.code(),
+                    "message": err.message(),
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct VerifyRequest {
+    #[serde(rename = "clientId")]
+    client_id: String,
+    #[serde(rename = "deviceToken")]
+    device_token: String,
+}
+
+async fn verify_handler(
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+    Json(body): Json<VerifyRequest>,
+) -> impl IntoResponse {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !state.allowed_origins.iter().any(|allowed| allowed == origin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ok = state
+        .pairing
+        .lock()
+        .unwrap()
+        .verify_device_token(&body.client_id, &body.device_token);
+    if ok {
+        StatusCode::OK.into_response()
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
 }
 
 async fn serve_index() -> impl IntoResponse {

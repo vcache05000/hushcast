@@ -1,4 +1,4 @@
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, Result};
 use rand::rngs::OsRng;
@@ -42,6 +42,10 @@ pub struct ClientModeUpdate {
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionCrypto {
     key: [u8; 32],
+    /// Cached AES-256-GCM instance so the per-frame hot path never redoes the
+    /// AES key schedule. Rebuilt only on `from_key`/`rotate`.
+    #[zeroize(skip)]
+    cipher: Aes256Gcm,
     nonce_prefix: [u8; 4],
     stream_id: u32,
     counter: u64,
@@ -54,6 +58,11 @@ pub struct SessionCrypto {
 }
 
 impl SessionCrypto {
+    fn make_cipher(key: &[u8; 32]) -> Aes256Gcm {
+        // Key length is fixed by the type, so this cannot fail.
+        Aes256Gcm::new_from_slice(key).expect("AES-256 key must be 32 bytes")
+    }
+
     pub fn from_key(key: [u8; 32]) -> Self {
         let mut nonce_prefix = [0u8; 4];
         let mut sid_bytes = [0u8; 4];
@@ -61,6 +70,7 @@ impl SessionCrypto {
         OsRng.fill_bytes(&mut sid_bytes);
         Self {
             key,
+            cipher: Self::make_cipher(&key),
             nonce_prefix,
             stream_id: u32::from_be_bytes(sid_bytes),
             counter: 1,
@@ -120,6 +130,76 @@ impl SessionCrypto {
         self.encrypt_with_type(MSG_AUDIO, codec_id, plaintext)
     }
 
+    /// Fast path for the 20 ms audio loop: writes `[header][ts][ciphertext][tag]`
+    /// into a reusable buffer so no intermediate timestamp/ciphertext allocation is needed.
+    pub fn encrypt_audio_frame_into(
+        &mut self,
+        codec_id: u8,
+        capture_ts_us: u64,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let counter = self.next_counter()?;
+        let header = Self::build_header(MSG_AUDIO, self.stream_id, counter, codec_id);
+        let nonce_bytes = Self::build_nonce(&self.nonce_prefix, counter);
+
+        out.clear();
+        out.reserve(HEADER_LEN + 8 + plaintext.len() + TAG_LEN);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&capture_ts_us.to_be_bytes());
+        out.extend_from_slice(plaintext);
+        self.seal(&nonce_bytes, &header, out)
+    }
+
+    fn next_counter(&mut self) -> Result<u64> {
+        let counter = self.counter;
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("frame counter overflow"))?;
+        Ok(counter)
+    }
+
+    /// Encrypt `out[HEADER_LEN..]` in place and append the authentication tag.
+    fn seal(
+        &mut self,
+        nonce: &[u8; 12],
+        header: &[u8; HEADER_LEN],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(Nonce::from_slice(nonce), header, &mut out[HEADER_LEN..])
+            .map_err(|_| anyhow!("AES-256-GCM encryption failed"))?;
+        out.extend_from_slice(&tag);
+
+        let elapsed_ns = start.elapsed().as_nanos();
+        self.encrypt_count += 1;
+        self.encrypt_total_ns += elapsed_ns;
+        if elapsed_ns > self.encrypt_max_ns {
+            self.encrypt_max_ns = elapsed_ns;
+        }
+        Ok(())
+    }
+
+    fn encrypt_with_type(
+        &mut self,
+        msg_type: u8,
+        codec_id: u8,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        let counter = self.next_counter()?;
+        let header = Self::build_header(msg_type, self.stream_id, counter, codec_id);
+        let nonce_bytes = Self::build_nonce(&self.nonce_prefix, counter);
+
+        let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + TAG_LEN);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(plaintext);
+        self.seal(&nonce_bytes, &header, &mut out)?;
+        Ok(out)
+    }
+
     /// Encrypt an authenticated heartbeat (`kind = 0`) or resync (`kind = 1`) control frame.
     pub fn encrypt_heartbeat_frame(&mut self, kind: u8) -> Result<Vec<u8>> {
         self.encrypt_with_type(MSG_HEARTBEAT, 0x00, &[kind])
@@ -149,47 +229,6 @@ impl SessionCrypto {
         res
     }
 
-    fn encrypt_with_type(
-        &mut self,
-        msg_type: u8,
-        codec_id: u8,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>> {
-        let counter = self.counter;
-        self.counter = self
-            .counter
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("frame counter overflow"))?;
-
-        let header = Self::build_header(msg_type, self.stream_id, counter, codec_id);
-        let nonce_bytes = Self::build_nonce(&self.nonce_prefix, counter);
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|_| anyhow!("invalid AES-256 key length"))?;
-
-        let start = Instant::now();
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: plaintext,
-                    aad: &header,
-                },
-            )
-            .map_err(|_| anyhow!("AES-256-GCM encryption failed"))?;
-        let elapsed_ns = start.elapsed().as_nanos();
-
-        self.encrypt_count += 1;
-        self.encrypt_total_ns += elapsed_ns;
-        if elapsed_ns > self.encrypt_max_ns {
-            self.encrypt_max_ns = elapsed_ns;
-        }
-
-        let mut out = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
-    }
-
     pub fn take_bench_stats(&mut self) -> Option<(f64, f64, u64)> {
         if self.encrypt_count == 0 {
             return None;
@@ -204,6 +243,7 @@ impl SessionCrypto {
     }
 
     pub fn rotate(&mut self, new_key: [u8; 32], new_prefix: [u8; 4], new_stream_id: u32) {
+        self.cipher = Self::make_cipher(&new_key);
         self.key.zeroize();
         self.key = new_key;
         self.nonce_prefix = new_prefix;
@@ -271,6 +311,34 @@ pub fn decrypt_and_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_frame_into_reuses_buffer_and_prefixes_timestamp() {
+        let key = [0x33u8; 32];
+        let mut sc = SessionCrypto::from_key(key);
+        let prefix = sc.nonce_prefix();
+        let mut out = Vec::new();
+
+        sc.encrypt_audio_frame_into(CODEC_OPUS, 123_456, b"opus-payload", &mut out)
+            .unwrap();
+        let capacity = out.capacity();
+        assert_eq!(out.len(), HEADER_LEN + 8 + b"opus-payload".len() + TAG_LEN);
+
+        let mut last = 0u64;
+        let dec = decrypt_and_verify(&key, &prefix, &mut last, &out).unwrap();
+        assert_eq!(dec.codec_id, CODEC_OPUS);
+        assert_eq!(&dec.payload[..8], &123_456u64.to_be_bytes());
+        assert_eq!(&dec.payload[8..], b"opus-payload");
+
+        // Reusing the same buffer must not shrink it or corrupt the next packet.
+        sc.encrypt_audio_frame_into(CODEC_PCM16, 999, b"second", &mut out)
+            .unwrap();
+        assert!(out.capacity() >= capacity);
+        let dec2 = decrypt_and_verify(&key, &prefix, &mut last, &out).unwrap();
+        assert_eq!(dec2.codec_id, CODEC_PCM16);
+        assert_eq!(&dec2.payload[8..], b"second");
+        assert_eq!(dec2.counter, dec.counter + 1);
+    }
 
     #[test]
     fn nonce_uniqueness_and_construction() {

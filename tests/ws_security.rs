@@ -3,18 +3,17 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hushcast::audio::jitter::JitterMode;
-use hushcast::audio::pacer::spawn_paced_pipeline;
+use hushcast::audio::pacer::{spawn_paced_pipeline_with_telemetry, PacerTelemetry};
 use hushcast::auth::pairing::PairingManager;
-use hushcast::capture::CapturedAudio;
-use hushcast::config::CodecKind;
+use hushcast::capture::{BufferPool, CapturedAudio};
 use hushcast::crypto::e2e::{
     decrypt_and_verify, SessionCrypto, CODEC_OPUS, CODEC_PCM16, HEADER_LEN, MSG_AUDIO,
     MSG_CLIENT_MODE, MSG_HEARTBEAT,
 };
 use hushcast::server::ws::ClientSendQueue;
-use hushcast::server::{build_router, ServerMetrics, ServerState, SimConfig};
-use std::net::SocketAddr;
-use std::sync::atomic::AtomicUsize;
+use hushcast::server::{build_router, ServerControl, ServerMetrics, ServerState, SimConfig};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -23,8 +22,17 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
+fn pair_test_device(pairing: &Arc<Mutex<PairingManager>>) -> String {
+    let mut p = pairing.lock().unwrap();
+    let pin = p.open_pairing();
+    let creds = p
+        .pair_with_pin(IpAddr::V4(Ipv4Addr::LOCALHOST), &pin, "Test iPhone")
+        .unwrap();
+    format!("resume.{}.{}", creds.client_id, creds.device_token)
+}
+
 async fn spawn_test_server(
-    grace: Duration,
+    _grace: Duration,
     max_clients: usize,
 ) -> (
     SocketAddr,
@@ -32,13 +40,14 @@ async fn spawn_test_server(
     Arc<Mutex<SessionCrypto>>,
     [u8; 32],
     [u8; 4],
-    broadcast::Sender<Arc<Bytes>>,
-    broadcast::Sender<Arc<Bytes>>,
+    broadcast::Sender<Bytes>,
+    broadcast::Sender<Bytes>,
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
     Arc<Mutex<[u8; 4]>>,
+    ServerState,
 ) {
-    let (pairing_mgr, kick_rx) = PairingManager::new_with_grace(grace);
+    let (pairing_mgr, kick_rx) = PairingManager::new();
     let key = pairing_mgr.session_key();
     let sc = SessionCrypto::from_key(key);
     let prefix = sc.nonce_prefix();
@@ -59,11 +68,12 @@ async fn spawn_test_server(
         pcm_tx: pcm_tx.clone(),
         opus_subs: opus_subs.clone(),
         pcm_subs: pcm_subs.clone(),
-        preferred_codec: CodecKind::Opus,
+        preferred_codec: Arc::new(AtomicU8::new(1)),
         active_clients: Arc::new(AtomicUsize::new(0)),
         max_clients,
         pairing: pairing.clone(),
         session_crypto: session_crypto.clone(),
+        force_rekey: Arc::new(AtomicBool::new(false)),
         kick_rx,
         nonce_prefix: nonce_prefix.clone(),
         allowed_origins: Arc::new(vec![origin]),
@@ -71,9 +81,14 @@ async fn spawn_test_server(
         capture_buffer_ms: 30,
         metrics: Arc::new(ServerMetrics::default()),
         sim: SimConfig::default(),
+        control_tx: broadcast::channel(16).0,
+        volume_pct: Arc::new(AtomicU8::new(100)),
+        muted: Arc::new(AtomicBool::new(false)),
+        default_mode: Arc::new(Mutex::new(None)),
+        lock_mode: Arc::new(AtomicBool::new(false)),
     };
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -94,12 +109,13 @@ async fn spawn_test_server(
         opus_subs,
         pcm_subs,
         nonce_prefix,
+        state,
     )
 }
 
 #[tokio::test]
 async fn ws_security_codec_selection_grace_replace_and_lag_resync() {
-    let (addr, pairing, session_crypto, key, prefix, opus_tx, _pcm_tx, _os, _ps, _np) =
+    let (addr, pairing, session_crypto, key, prefix, opus_tx, _pcm_tx, _os, _ps, _np, _state) =
         spawn_test_server(Duration::from_secs(60), 1).await;
     let origin = format!("https://{addr}");
     let ws_url = format!("ws://{addr}/ws");
@@ -126,9 +142,8 @@ async fn ws_security_codec_selection_grace_replace_and_lag_resync() {
     );
     assert!(tokio_tungstenite::connect_async(req_bad_token).await.is_err());
 
-    // 3. Valid Token + codecs.pcm -> server picks PCM (1) for this connection
-    let pairing_url = pairing.lock().unwrap().pairing_url(addr.ip(), addr.port()).unwrap();
-    let token = pairing_url.split("&t=").nth(1).unwrap().to_string();
+    // 3. Valid paired credential + codecs.pcm -> server picks PCM (1) for this connection
+    let cred = pair_test_device(&pairing);
 
     let mut req_pcm = ws_url.clone().into_client_request().unwrap();
     req_pcm
@@ -136,7 +151,7 @@ async fn ws_security_codec_selection_grace_replace_and_lag_resync() {
         .insert("Origin", HeaderValue::from_str(&origin).unwrap());
     req_pcm.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_str(&format!("hushcast-v1, codecs.pcm, token.{token}")).unwrap(),
+        HeaderValue::from_str(&format!("hushcast-v1, codecs.pcm, {cred}")).unwrap(),
     );
     let (mut ws_pcm, _) = tokio_tungstenite::connect_async(req_pcm).await.unwrap();
     let hello_pcm: serde_json::Value = serde_json::from_str(
@@ -151,19 +166,13 @@ async fn ws_security_codec_selection_grace_replace_and_lag_resync() {
     drop(ws_pcm);
 
     // 4. Reconnect with codecs.opus-pcm -> server picks Opus (2) and replaces without hitting max_clients=1
-    let client_id = hello_pcm["clientId"].as_str().unwrap().to_string();
-    let resume_secret = hello_pcm["resumeSecret"].as_str().unwrap().to_string();
-
     let mut req_opus = ws_url.clone().into_client_request().unwrap();
     req_opus
         .headers_mut()
         .insert("Origin", HeaderValue::from_str(&origin).unwrap());
     req_opus.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_str(&format!(
-            "hushcast-v1, codecs.opus-pcm, resume.{client_id}.{resume_secret}"
-        ))
-        .unwrap(),
+        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, {cred}")).unwrap(),
     );
     let (mut ws_opus, _) = tokio_tungstenite::connect_async(req_opus).await.unwrap();
     let hello_opus: serde_json::Value = serde_json::from_str(
@@ -182,7 +191,7 @@ async fn ws_security_codec_selection_grace_replace_and_lag_resync() {
         .unwrap()
         .encrypt_audio_frame(CODEC_OPUS, b"audio-payload-1")
         .unwrap();
-    opus_tx.send(Arc::new(Bytes::from(pkt1))).unwrap();
+    opus_tx.send(Bytes::from(pkt1)).unwrap();
 
     let bin1 = match ws_opus.next().await.unwrap().unwrap() {
         Message::Binary(b) => b,
@@ -200,7 +209,7 @@ async fn ws_security_codec_selection_grace_replace_and_lag_resync() {
             .unwrap()
             .encrypt_audio_frame(CODEC_OPUS, &[i; 8])
             .unwrap();
-        let _ = opus_tx.send(Arc::new(Bytes::from(p)));
+        let _ = opus_tx.send(Bytes::from(p));
     }
     let mut saw_resync = false;
     for _ in 0..16 {
@@ -218,11 +227,12 @@ async fn ws_security_codec_selection_grace_replace_and_lag_resync() {
 
 #[tokio::test]
 async fn paced_pipeline_emits_steady_20ms_frames_including_silence() {
-    let (addr, pairing, session_crypto, key, prefix, opus_tx, pcm_tx, opus_subs, pcm_subs, nonce_prefix) =
+    let (addr, pairing, session_crypto, key, prefix, opus_tx, pcm_tx, opus_subs, pcm_subs, nonce_prefix, _state) =
         spawn_test_server(Duration::from_secs(60), 2).await;
     let (cap_tx, cap_rx) = mpsc::channel::<CapturedAudio>(8);
+    let telemetry = Arc::new(PacerTelemetry::default());
 
-    let handle = spawn_paced_pipeline(
+    let handle = spawn_paced_pipeline_with_telemetry(
         cap_rx,
         opus_tx,
         pcm_tx,
@@ -232,10 +242,12 @@ async fn paced_pipeline_emits_steady_20ms_frames_including_silence() {
         pairing.clone(),
         nonce_prefix,
         30,
+        Arc::new(AtomicBool::new(false)),
+        BufferPool::default(),
+        telemetry.clone(),
     );
 
-    let pairing_url = pairing.lock().unwrap().pairing_url(addr.ip(), addr.port()).unwrap();
-    let token = pairing_url.split("&t=").nth(1).unwrap().to_string();
+    let cred = pair_test_device(&pairing);
     let origin = format!("https://{addr}");
 
     let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
@@ -243,7 +255,7 @@ async fn paced_pipeline_emits_steady_20ms_frames_including_silence() {
         .insert("Origin", HeaderValue::from_str(&origin).unwrap());
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, token.{token}")).unwrap(),
+        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, {cred}")).unwrap(),
     );
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let _hello = ws.next().await.unwrap().unwrap();
@@ -264,6 +276,15 @@ async fn paced_pipeline_emits_steady_20ms_frames_including_silence() {
     let elapsed = t0.elapsed();
     assert!(elapsed >= Duration::from_millis(60), "too fast: {elapsed:?}");
     assert!(elapsed <= Duration::from_millis(300), "too slow: {elapsed:?}");
+
+    // The pacer must record per-stage telemetry while encoding/encrypting.
+    use Ordering::Relaxed;
+    assert!(telemetry.frames_sent.load(Relaxed) >= 5);
+    assert!(telemetry.encode_ops.load(Relaxed) >= 5);
+    assert!(telemetry.encode_ns.load(Relaxed) > 0);
+    assert!(telemetry.encrypt_ops.load(Relaxed) >= 5);
+    assert!(telemetry.encrypt_ns.load(Relaxed) > 0);
+    assert!(telemetry.send_ops.load(Relaxed) >= 5);
 
     drop(cap_tx);
     handle.abort();
@@ -303,7 +324,7 @@ async fn min_40_queue_limit_drops_oldest_and_sends_max_one_resync_per_second() {
     assert_eq!(q.max_frames(), 5);
     let mut total_dropped = 0;
     for i in 0..12u8 {
-        total_dropped += q.push_audio(Arc::new(Bytes::from(vec![i])));
+        total_dropped += q.push_audio(Bytes::from(vec![i]));
     }
     assert_eq!(q.audio_len(), 5);
     assert_eq!(total_dropped, 7);
@@ -314,10 +335,9 @@ async fn min_40_queue_limit_drops_oldest_and_sends_max_one_resync_per_second() {
     assert_eq!(kept, vec![7, 8, 9, 10, 11]);
 
     // 2. Loopback WebSocket check: client declares mode.min_40, stops reading while 12 frames arrive.
-    let (addr, pairing, session_crypto, key, prefix, opus_tx, _pcm_tx, _os, _ps, _np) =
+    let (addr, pairing, session_crypto, key, prefix, opus_tx, _pcm_tx, _os, _ps, _np, _state) =
         spawn_test_server(Duration::from_secs(60), 2).await;
-    let pairing_url = pairing.lock().unwrap().pairing_url(addr.ip(), addr.port()).unwrap();
-    let token = pairing_url.split("&t=").nth(1).unwrap().to_string();
+    let cred = pair_test_device(&pairing);
     let origin = format!("https://{addr}");
 
     let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
@@ -325,7 +345,7 @@ async fn min_40_queue_limit_drops_oldest_and_sends_max_one_resync_per_second() {
         .insert("Origin", HeaderValue::from_str(&origin).unwrap());
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, mode.min_40, token.{token}")).unwrap(),
+        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, mode.min_40, {cred}")).unwrap(),
     );
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let hello: serde_json::Value = serde_json::from_str(
@@ -346,7 +366,7 @@ async fn min_40_queue_limit_drops_oldest_and_sends_max_one_resync_per_second() {
             .unwrap()
             .encrypt_audio_frame(CODEC_OPUS, &[i; 8])
             .unwrap();
-        let _ = opus_tx.send(Arc::new(Bytes::from(pkt)));
+        let _ = opus_tx.send(Bytes::from(pkt));
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -374,10 +394,9 @@ async fn min_40_queue_limit_drops_oldest_and_sends_max_one_resync_per_second() {
 
 #[tokio::test]
 async fn authenticated_mode_change_updates_queue_not_codec_and_unauth_rejected() {
-    let (addr, pairing, session_crypto, key, prefix, opus_tx, _pcm_tx, _os, _ps, _np) =
+    let (addr, pairing, session_crypto, key, prefix, opus_tx, _pcm_tx, _os, _ps, _np, _state) =
         spawn_test_server(Duration::from_secs(60), 2).await;
-    let pairing_url = pairing.lock().unwrap().pairing_url(addr.ip(), addr.port()).unwrap();
-    let token = pairing_url.split("&t=").nth(1).unwrap().to_string();
+    let cred = pair_test_device(&pairing);
     let origin = format!("https://{addr}");
 
     // Unauthenticated mode change / connection without valid token is rejected.
@@ -387,7 +406,7 @@ async fn authenticated_mode_change_updates_queue_not_codec_and_unauth_rejected()
         .insert("Origin", HeaderValue::from_str(&origin).unwrap());
     unauth_req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_static("hushcast-v1, codecs.opus-pcm, mode.min_40, token.invalid"),
+        HeaderValue::from_static("hushcast-v1, codecs.opus-pcm, mode.min_40, resume.invalid.secret"),
     );
     assert!(tokio_tungstenite::connect_async(unauth_req).await.is_err());
 
@@ -397,7 +416,7 @@ async fn authenticated_mode_change_updates_queue_not_codec_and_unauth_rejected()
         .insert("Origin", HeaderValue::from_str(&origin).unwrap());
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, mode.stable, token.{token}")).unwrap(),
+        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, mode.stable, {cred}")).unwrap(),
     );
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let hello: serde_json::Value = serde_json::from_str(
@@ -432,7 +451,7 @@ async fn authenticated_mode_change_updates_queue_not_codec_and_unauth_rejected()
         .unwrap()
         .encrypt_audio_frame(CODEC_OPUS, b"after-mode-change")
         .unwrap();
-    opus_tx.send(Arc::new(Bytes::from(pkt))).unwrap();
+    opus_tx.send(Bytes::from(pkt)).unwrap();
 
     let mut last = 0u64;
     let mut got_opus = false;
@@ -448,4 +467,63 @@ async fn authenticated_mode_change_updates_queue_not_codec_and_unauth_rejected()
         }
     }
     assert!(got_opus, "expected Opus audio frame after authenticated mode change");
+}
+
+#[tokio::test]
+async fn pc_controls_push_defaults_and_live_volume_to_phone() {
+    let (addr, pairing, _sc, _key, _prefix, _opus, _pcm, _os, _ps, _np, state) =
+        spawn_test_server(Duration::from_secs(60), 2).await;
+
+    // PC-side defaults chosen before the phone connects.
+    *state.default_mode.lock().unwrap() = Some(JitterMode::Low150);
+    state.lock_mode.store(true, Ordering::Relaxed);
+    state.volume_pct.store(35, Ordering::Relaxed);
+    state.muted.store(true, Ordering::Relaxed);
+
+    let cred = pair_test_device(&pairing);
+    let origin = format!("https://{addr}");
+    let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Origin", HeaderValue::from_str(&origin).unwrap());
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_str(&format!("hushcast-v1, codecs.opus-pcm, mode.stable, {cred}")).unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    let hello: serde_json::Value = serde_json::from_str(
+        match ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => t,
+            other => panic!("expected hello, got {other:?}"),
+        }
+        .as_str(),
+    )
+    .unwrap();
+
+    // The PC default overrides the phone's requested `stable` mode.
+    assert_eq!(hello["bufferMode"].as_str().unwrap(), "low_150");
+    assert_eq!(hello["volumePct"].as_u64().unwrap(), 35);
+    assert!(hello["muted"].as_bool().unwrap());
+    assert!(hello["lockBufferMode"].as_bool().unwrap());
+
+    // Live PC volume change is pushed to the phone as a JSON control frame.
+    state
+        .control_tx
+        .send(ServerControl::Volume {
+            pct: 80,
+            muted: false,
+        })
+        .unwrap();
+
+    let volume_msg = loop {
+        match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => break t,
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("expected a text control frame, got {other:?}"),
+        }
+    };
+    let volume: serde_json::Value = serde_json::from_str(volume_msg.as_str()).unwrap();
+    assert_eq!(volume["type"].as_str().unwrap(), "volume");
+    assert_eq!(volume["pct"].as_u64().unwrap(), 80);
+    assert!(!volume["muted"].as_bool().unwrap());
 }

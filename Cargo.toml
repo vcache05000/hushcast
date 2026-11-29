@@ -1,6 +1,6 @@
 [package]
 name = "hushcast"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
 description = "Low-latency end-to-end encrypted system audio streaming from PC to iPhone Safari over local Wi-Fi"
 license = "MIT"
@@ -14,10 +14,13 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.15"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 futures-util = "0.3"
+mdns-sd = "0.22"
 opus = "0.3"
 qrcode = "0.14"
 rand = "0.8"
+raw-window-handle = "0.6"
 rcgen = "0.13"
 rubato = "0.16"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -32,7 +35,9 @@ tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.20"
 wasapi = "0.16"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

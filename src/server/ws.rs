@@ -1,6 +1,6 @@
-use super::ServerState;
+use super::{ServerControl, ServerState};
 use crate::audio::jitter::JitterMode;
-use crate::auth::pairing::AuthOutcome;
+use crate::auth::pairing::{AuthError, AuthOutcome, REVOKED_GENERATION};
 use crate::config::CodecKind;
 use crate::crypto::e2e::{
     decrypt_and_verify, ClientModeUpdate, ClientStatsReport, SessionCrypto, CODEC_OPUS,
@@ -28,7 +28,7 @@ const WS_DEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-client send queue with mode-dependent depth limit that drops oldest frames on overflow.
 pub struct ClientSendQueue {
     ctrl_queue: VecDeque<Message>,
-    audio_queue: VecDeque<Arc<Bytes>>,
+    audio_queue: VecDeque<Bytes>,
     max_frames: usize,
     closed: bool,
 }
@@ -63,7 +63,7 @@ impl ClientSendQueue {
     }
 
     /// Enqueue an audio frame, dropping the oldest frame(s) if at or above `max_frames`.
-    pub fn push_audio(&mut self, frame: Arc<Bytes>) -> usize {
+    pub fn push_audio(&mut self, frame: Bytes) -> usize {
         let mut dropped = 0;
         while self.audio_queue.len() >= self.max_frames {
             self.audio_queue.pop_front();
@@ -80,16 +80,14 @@ impl ClientSendQueue {
     /// Enqueue an encrypted resync frame in-order at the back of the audio queue
     /// so its monotonic AES-GCM counter is never delivered ahead of older queued frames.
     pub fn push_resync(&mut self, pkt: Vec<u8>) {
-        self.audio_queue.push_back(Arc::new(Bytes::from(pkt)));
+        self.audio_queue.push_back(Bytes::from(pkt));
     }
 
     pub fn pop_next(&mut self) -> Option<Message> {
         if let Some(m) = self.ctrl_queue.pop_front() {
             return Some(m);
         }
-        self.audio_queue
-            .pop_front()
-            .map(|f| Message::Binary(Bytes::clone(&f)))
+        self.audio_queue.pop_front().map(Message::Binary)
     }
 }
 
@@ -117,7 +115,7 @@ pub async fn ws_handler(
     let credential = protocols_hdr
         .split(',')
         .map(str::trim)
-        .find(|p| p.starts_with("token.") || p.starts_with("resume."))
+        .find(|p| p.starts_with("resume."))
         .unwrap_or("");
 
     // Client states supported codecs in subprotocol: `codecs.opus-pcm` or `codecs.pcm`.
@@ -129,14 +127,21 @@ pub async fn ws_handler(
         .unwrap_or(true);
 
     // Client states initial buffer mode in subprotocol: `mode.auto`, `mode.min_40`, etc.
-    let initial_mode = protocols_hdr
+    let requested_mode = protocols_hdr
         .split(',')
         .map(str::trim)
         .find_map(|p| p.strip_prefix("mode."))
         .and_then(JitterMode::from_wire_str)
         .unwrap_or(JitterMode::Auto);
+    // A PC-configured default overrides the phone's saved mode for new connections.
+    let initial_mode = state
+        .default_mode
+        .lock()
+        .unwrap()
+        .unwrap_or(requested_mode);
 
-    let chosen_codec = if state.preferred_codec == CodecKind::Opus && client_supports_opus {
+    let pref_opus = state.preferred_codec.load(Ordering::Relaxed) == 1;
+    let chosen_codec = if pref_opus && client_supports_opus {
         CodecKind::Opus
     } else {
         CodecKind::Pcm
@@ -147,7 +152,12 @@ pub async fn ws_handler(
         match pairing.authenticate(peer.ip(), credential) {
             Ok(outcome) => outcome,
             Err(err) => {
-                return (StatusCode::UNAUTHORIZED, format!("{}:{}", err.code(), err.message())).into_response();
+                let status = if matches!(err, AuthError::Disconnected { .. }) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                return (status, format!("{}:{}", err.code(), err.message())).into_response();
             }
         }
     };
@@ -163,8 +173,7 @@ pub async fn ws_handler(
         let prev = state.active_clients.fetch_add(1, Ordering::SeqCst);
         if prev >= state.max_clients {
             state.active_clients.fetch_sub(1, Ordering::SeqCst);
-            let (AuthOutcome::Paired { client_id, generation, .. }
-            | AuthOutcome::Resumed { client_id, generation, .. }) = &auth_outcome;
+            let AuthOutcome::Resumed { client_id, generation, .. } = &auth_outcome;
             state
                 .pairing
                 .lock()
@@ -194,24 +203,13 @@ async fn handle_socket(
     chosen_codec: CodecKind,
     initial_mode: JitterMode,
 ) {
-    let (client_id, resume_secret, generation, mut replace_rx) = match &auth {
-        AuthOutcome::Paired {
-            client_id,
-            resume_secret,
-            generation,
-            replace_rx,
-        } => (
-            client_id.clone(),
-            Some(resume_secret.clone()),
-            *generation,
-            replace_rx.clone(),
-        ),
+    let (client_id, generation, mut replace_rx) = match &auth {
         AuthOutcome::Resumed {
             client_id,
             generation,
             replace_rx,
             ..
-        } => (client_id.clone(), None, *generation, replace_rx.clone()),
+        } => (client_id.clone(), *generation, replace_rx.clone()),
     };
 
     let (codec_id, codec_label, mut rx, sub_counter) = match chosen_codec {
@@ -248,10 +246,18 @@ async fn handle_socket(
     if state.notify_on_connect {
         println!("[NOTIFY] Client connected from {}", peer.ip());
     }
+    state.pairing.lock().unwrap().update_client_runtime(
+        &client_id,
+        Some(initial_mode.as_wire_str()),
+        Some(if codec_id == CODEC_OPUS { "Opus" } else { "PCM" }),
+        None,
+        Some(0),
+    );
 
     let (mut sender, mut receiver) = socket.split();
     let mut kick_rx = state.kick_rx.clone();
     let initial_kick = *kick_rx.borrow_and_update();
+    let mut control_rx = state.control_tx.subscribe();
     let _ = replace_rx.borrow_and_update();
 
     let (nonce_prefix, stream_id) = {
@@ -259,8 +265,12 @@ async fn handle_socket(
         let sid = state.session_crypto.lock().unwrap().stream_id();
         (p, sid)
     };
+    let session_key_b64 = BASE64_STD.encode(state.pairing.lock().unwrap().session_key());
     let nonce_prefix_b64 = BASE64_STD.encode(nonce_prefix);
     let stats_prefix = SessionCrypto::client_stats_prefix(&nonce_prefix);
+    let volume_pct = state.volume_pct.load(Ordering::Relaxed);
+    let muted = state.muted.load(Ordering::Relaxed);
+    let lock_buffer_mode = state.lock_mode.load(Ordering::Relaxed);
 
     let hello = serde_json::json!({
         "type": "hello",
@@ -271,10 +281,13 @@ async fn handle_socket(
         "codecLabel": codec_label,
         "captureBufferMs": state.capture_buffer_ms,
         "bufferMode": initial_mode.as_wire_str(),
+        "lockBufferMode": lock_buffer_mode,
+        "volumePct": volume_pct,
+        "muted": muted,
         "noncePrefix": nonce_prefix_b64,
         "streamId": stream_id,
         "clientId": client_id,
-        "resumeSecret": resume_secret,
+        "sessionKey": session_key_b64,
     });
     if sender
         .send(Message::Text(hello.to_string().into()))
@@ -332,12 +345,15 @@ async fn handle_socket(
     let ping_epoch = Instant::now();
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `interval` yields an immediate first tick; consume it so the first ping/heartbeat
+    // is sent after a full period instead of racing the first audio frames.
+    ping_interval.tick().await;
     let mut last_pong = Instant::now();
     let mut smoothed_rtt_ms: Option<f32> = None;
     let mut last_resync_at = Instant::now() - Duration::from_secs(5);
     let mut lag_accum: u64 = 0;
     let mut last_stats_counter: u64 = 0;
-    let mut sim_hold_buf: Vec<Arc<Bytes>> = Vec::new();
+    let mut sim_hold_buf: Vec<Bytes> = Vec::new();
     let mut sim_frame_tick: u64 = 0;
     let disconnect_reason;
     let mut was_replaced = false;
@@ -440,16 +456,25 @@ async fn handle_socket(
                     break;
                 }
                 let ts_us = ping_epoch.elapsed().as_micros() as u64;
-                {
+                let q_len = {
                     let mut q = send_queue.lock().unwrap();
+                    let len = q.audio_len();
                     q.push_ctrl(Message::Ping(Bytes::copy_from_slice(&ts_us.to_be_bytes())));
                     if let Some(rtt) = smoothed_rtt_ms {
                         if let Ok(hb) = state.session_crypto.lock().unwrap().encrypt_heartbeat_with_rtt(rtt.round().clamp(0.0, u16::MAX as f32) as u16) {
                             q.push_resync(hb);
                         }
                     }
-                }
+                    len
+                };
                 send_notify.notify_one();
+                state.pairing.lock().unwrap().update_client_runtime(
+                    &client_id,
+                    None,
+                    None,
+                    smoothed_rtt_ms,
+                    Some(q_len),
+                );
             }
             incoming = receiver.next() => {
                 match incoming {
@@ -484,8 +509,22 @@ async fn handle_socket(
                                 }
                             } else if dec.msg_type == MSG_CLIENT_MODE {
                                 if let Ok(upd) = serde_json::from_slice::<ClientModeUpdate>(&dec.payload) {
-                                    if let Some(new_mode) = JitterMode::from_wire_str(&upd.mode) {
+                                    if state.lock_mode.load(Ordering::Relaxed) {
+                                        debug!(
+                                            code = "WS_MODE_LOCKED",
+                                            client_id = %client_id,
+                                            requested = %upd.mode,
+                                            "Ignored client buffer mode change (locked by PC)"
+                                        );
+                                    } else if let Some(new_mode) = JitterMode::from_wire_str(&upd.mode) {
                                         let trimmed = send_queue.lock().unwrap().set_mode(new_mode);
+                                        state.pairing.lock().unwrap().update_client_runtime(
+                                            &client_id,
+                                            Some(new_mode.as_wire_str()),
+                                            None,
+                                            None,
+                                            None,
+                                        );
                                         info!(
                                             code = "WS_MODE_CHANGED",
                                             client_id = %client_id,
@@ -526,16 +565,109 @@ async fn handle_socket(
                     break;
                 }
             }
-            changed = replace_rx.changed() => {
-                if changed.is_ok() && *replace_rx.borrow() > generation {
-                    was_replaced = true;
-                    disconnect_reason = "replaced";
-                    {
-                        let mut q = send_queue.lock().unwrap();
-                        q.push_ctrl(Message::Close(None));
+            res = control_rx.recv() => {
+                match res {
+                    Ok(control) => {
+                        match control {
+                            ServerControl::Volume { pct, muted } => {
+                                let payload = serde_json::json!({
+                                    "type": "volume",
+                                    "pct": pct,
+                                    "muted": muted,
+                                })
+                                .to_string();
+                                send_queue
+                                    .lock()
+                                    .unwrap()
+                                    .push_ctrl(Message::Text(payload.into()));
+                                send_notify.notify_one();
+                            }
+                            ServerControl::Mode { mode, lock } => {
+                                if let Some(new_mode) = mode {
+                                    let trimmed = send_queue.lock().unwrap().set_mode(new_mode);
+                                    state.pairing.lock().unwrap().update_client_runtime(
+                                        &client_id,
+                                        Some(new_mode.as_wire_str()),
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    debug!(
+                                        code = "WS_MODE_FORCED",
+                                        client_id = %client_id,
+                                        mode = new_mode.as_wire_str(),
+                                        trimmed,
+                                        "PC applied buffer mode"
+                                    );
+                                }
+                                let payload = serde_json::json!({
+                                    "type": "mode",
+                                    "mode": mode.map(|m| m.as_wire_str()),
+                                    "lock": lock,
+                                })
+                                .to_string();
+                                send_queue
+                                    .lock()
+                                    .unwrap()
+                                    .push_ctrl(Message::Text(payload.into()));
+                                send_notify.notify_one();
+                            }
+                            ServerControl::Disconnect { target, hold_secs } => {
+                                if target.as_deref().is_none_or(|t| t == client_id) {
+                                    let payload = serde_json::json!({
+                                        "type": "disconnect",
+                                        "holdSecs": hold_secs,
+                                    })
+                                    .to_string();
+                                    {
+                                        let mut q = send_queue.lock().unwrap();
+                                        q.push_ctrl(Message::Text(payload.into()));
+                                        q.push_ctrl(Message::Close(None));
+                                    }
+                                    send_notify.notify_one();
+                                    disconnect_reason = "disconnected_by_pc";
+                                    break;
+                                }
+                            }
+                            ServerControl::Reconnect { target } => {
+                                if target.as_deref().is_none_or(|t| t == client_id) {
+                                    {
+                                        let mut q = send_queue.lock().unwrap();
+                                        q.push_ctrl(Message::Text(r#"{"type":"reconnect"}"#.into()));
+                                        q.push_ctrl(Message::Close(None));
+                                    }
+                                    send_notify.notify_one();
+                                    disconnect_reason = "codec_reconnect";
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    send_notify.notify_one();
-                    break;
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+            changed = replace_rx.changed() => {                if changed.is_ok() {
+                    let val = *replace_rx.borrow();
+                    if val == REVOKED_GENERATION {
+                        {
+                            let mut q = send_queue.lock().unwrap();
+                            q.push_ctrl(Message::Text(r#"{"type":"kicked"}"#.into()));
+                            q.push_ctrl(Message::Close(None));
+                        }
+                        send_notify.notify_one();
+                        disconnect_reason = "revoked";
+                        break;
+                    } else if val > generation {
+                        was_replaced = true;
+                        disconnect_reason = "replaced";
+                        {
+                            let mut q = send_queue.lock().unwrap();
+                            q.push_ctrl(Message::Close(None));
+                        }
+                        send_notify.notify_one();
+                        break;
+                    }
                 }
             }
         }

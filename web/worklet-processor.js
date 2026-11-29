@@ -10,7 +10,7 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
     this.writeIdx = 0;
     this.available = 0;
 
-    this.mode = "auto"; // "auto" | "stable" | "low_150" | "very_low_80" | "min_40"
+    this.mode = "auto"; // "auto" | "low_150" | "min_40" | "stable"
     this.targetMs = 400;
     this.primed = false;
     this.underruns = 0;
@@ -32,12 +32,11 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
       const msg = ev.data;
       if (!msg) return;
       if (msg.type === "mode") {
-        const m = msg.mode === "low_latency" ? "low_150" : (msg.mode || "auto");
+        let m = msg.mode === "low_latency" ? "low_150" : (msg.mode || "auto");
+        if (m === "very_low_80") m = "min_40";
         this.mode = m;
         if (this.mode === "min_40") {
           this.targetMs = 40;
-        } else if (this.mode === "very_low_80") {
-          this.targetMs = 80;
         } else if (this.mode === "low_150") {
           this.targetMs = 150;
         } else if (this.mode === "stable") {
@@ -68,7 +67,7 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
   }
 
   isFixedLowMode() {
-    return this.mode === "low_150" || this.mode === "very_low_80" || this.mode === "min_40";
+    return this.mode === "low_150" || this.mode === "min_40";
   }
 
   primeThresholdFrames() {
@@ -119,7 +118,7 @@ class HushcastRingProcessor extends AudioWorkletProcessor {
   }
 
   maxExcessMs() {
-    if (this.mode === "min_40" || this.mode === "very_low_80") return 40;
+    if (this.mode === "min_40") return 40;
     if (this.mode === "low_150") return 60;
     return 200;
   }

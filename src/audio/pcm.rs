@@ -9,14 +9,15 @@ impl AudioEncoder for Pcm16Encoder {
         0x01
     }
 
-    fn encode(&mut self, stereo_f32: &[f32]) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(stereo_f32.len() * 2);
+    fn encode_into(&mut self, stereo_f32: &[f32], out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        out.reserve(stereo_f32.len() * 2);
         for &sample in stereo_f32 {
             let clamped = sample.clamp(-1.0, 1.0);
             let s16 = (clamped * 32767.0).round() as i16;
             out.extend_from_slice(&s16.to_le_bytes());
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -34,5 +35,11 @@ mod tests {
         assert_eq!(i16::from_le_bytes([bytes[4], bytes[5]]), -32767);
         assert_eq!(i16::from_le_bytes([bytes[6], bytes[7]]), 32767);
         assert_eq!(i16::from_le_bytes([bytes[8], bytes[9]]), -32767);
+
+        // Reusing a caller buffer matches the allocating wrapper.
+        let mut reused = Vec::new();
+        enc.encode_into(&[0.0, 1.0, -1.0, 1.5, -1.5], &mut reused)
+            .unwrap();
+        assert_eq!(reused, bytes);
     }
 }

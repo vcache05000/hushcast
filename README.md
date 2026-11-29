@@ -6,17 +6,19 @@
 
 ## About
 
-Hushcast streams everything playing on your PC straight to iPhone over your local Wi-Fi. Just run a single program on Windows, scan the QR code in your terminal, and start listening with private, encrypted audio and lock-screen controls.
+Hushcast streams everything playing on your PC straight to iPhone over your local Wi-Fi. Just run a single program on Windows, scan the QR code in the app, and open **`https://hushcast.local`** with private, encrypted audio and lock-screen controls.
 
 ---
 
 ## Key Features
 
-- **No iOS App Needed:** Works directly in iPhone Safari—no App Store downloads, accounts, or sideloading required.
+- **No iOS App Needed:** Works directly in iPhone Safari-no App Store downloads, accounts, or sideloading required.
 - **Zero-Install Windows App:** Runs from a single portable `hushcast.exe` file without cluttering your PC with extra dependencies.
+- **mDNS Name:** Open `https://hushcast.local` from the iPhone — no IP address to remember.
 - **Low-Latency Audio:** Streams crisp stereo audio in real time, with adjustable buffer modes so you can prioritize either rock-solid stability or minimal delay.
 - **Private & Encrypted:** Keeps your audio locked to your own devices on your local network using end-to-end encryption and a pairing key that never leaves your phone.
 - **Lock-Screen & Background Playback:** Keeps playing even when you lock your iPhone or switch apps, complete with Control Center playback controls and quick resume after phone calls.
+- **PC-Side Controls:** Change phone volume or mute it, choose a buffer mode, temporarily disconnect phones (they stay paired), and apply codec changes from the desktop app or tray.
 - **Automatic Reconnect:** Recovers automatically from brief Wi-Fi drops or Safari refreshes without making you re-scan the QR code.
 
 ---
@@ -31,34 +33,32 @@ Hushcast streams everything playing on your PC straight to iPhone over your loca
 
 ### 1. Run Hushcast
 ```powershell
-# Start streaming the default output device (Opus, port 8443)
 .\hushcast.exe
-
-# List available audio output devices
-.\hushcast.exe --list-devices
-
-# Select a specific device
-.\hushcast.exe --device "Speakers"
 ```
 
 ### 2. Connecting
-1. Scan the terminal QR code with the iPhone Camera app.
-2. Tap **Tap to start** in Safari (required by iOS before audio playback can begin).
-3. Choose a **Buffer Mode** (saved locally; updates both the client jitter buffer and the server's per-client send queue without resetting the codec):
+1. In the desktop app, open **Settings → Pair new phone**, then scan the QR code with the iPhone Camera app. The QR uses **`https://hushcast.local:<port>/`**; the direct-IP fallback is shown under it.
+2. Enter PIN shown on desktop app
+3. Tap **Tap to start** in Safari (required by iOS before audio playback can begin).
+
+---
+
+### Buffer mode
 
 | Mode | Client Buffer Target | Server Send Queue Limit | Notes |
 | --- | --- | --- | --- |
 | `Auto (default)` | 400 ms -> 60 ms floor | 1000 ms | Grows in one jump on stalls; shrinks slowly on quiet links |
-| `Stable (400 ms)` | >= 400 ms | 1000 ms | Grows on stalls, never shrinks below 400 ms |
-| `Low (150 ms)` | Fixed 150 ms | 250 ms |  Good Wi-Fi only |
-| `Very low (80 ms)` | Fixed 80 ms | 150 ms | Good Wi-Fi only |
-| `Minimum (40 ms)` | Fixed 40 ms | 100 ms | Good Wi-Fi only |
+| `Low latency (40 ms)` | Fixed 40 ms | 100 ms | Best on a strong 5 GHz link |
+| `Balanced (150 ms)` | Fixed 150 ms | 250 ms | Good Wi-Fi |
+| `Smooth (400 ms)` | >= 400 ms | 1000 ms | Grows on stalls, never shrinks below 400 ms |
 
-### Interactive Terminal Commands
-While Hushcast is running, type a key and press Enter:
-- `p` — Re-open the 2-minute pairing window and print a new QR code
-- `k` — Kick all connected clients, revoke all resume secrets, and rotate keys
-- `q` — Quit
+---
+
+### PC Controls
+- **Volume & mute** (Home or tray): adjusts every connected phone and is applied to new connections.
+- **Buffer mode** (Home or tray): one click applies to connected phones immediately and becomes the mode used by new phones.
+- **Codec** (Home): one click applies the preferred codec; connected phones reconnect if needed.
+- **Disconnect / Disconnect all** (Settings → Phones): drops phones temporarily while keeping them paired. Reconnects are refused for the **Disconnect hold (s)** configured in Settings.
 
 ---
 
@@ -70,23 +70,15 @@ While Hushcast is running, type a key and press Enter:
 
 ---
 
-## CLI Options
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--list-devices` | `false` | List audio output devices and exit |
-| `-d, --device <NAME_OR_IDX>` | default device | Output device substring or index |
-| `-c, --config <PATH>` | `%APPDATA%\hushcast\config.toml` | Path to TOML configuration file |
-| `--bind <IP>` | LAN IP | Bind IP address |
-| `-p, --port <PORT>` | `8443` | HTTPS/WSS listening port |
-| `--ca-port <PORT>` | disabled | HTTP port for iPhone CA certificate setup |
-| `--codec <opus\|pcm>` | `opus` | Preferred audio codec |
-| `--max-clients <N>` | `1` | Maximum simultaneous connected clients |
-| `--grace-minutes <N>` | `10` | Session resume grace period after disconnect |
-| `--capture-buffer-ms <MS>` | `30` | Server capture smoothing buffer in ms |
-| `--notify` | `false` | Print console notification when a client connects |
-| `--simulate-jitter <MS>` | `0` | Dev-only: simulate network jitter |
-| `--simulate-loss <PCT>` | `0` | Dev-only: simulate packet drop percentage |
-| `--simulate-stall <MS>` | `0` | Dev-only: simulate periodic TCP stall bursts |
+## Performance Notes
+The audio path is built to run at a steady 50 frames/sec with no per-frame allocations after warmup:
+
+- **Shared capture buffers.** WASAPI loopback writes into a small reusable buffer pool. The audio callback never allocates in the steady state and uses `try_lock`, so it never blocks on the pool.
+- **Single-pass resampling.** 48 kHz devices go straight to interleaved output; other rates use preallocated `rubato` buffers and in-place conversion.
+- **Reused encode/crypto buffers.** Opus/PCM encoding and AES-256-GCM sealing reuse their scratch buffers, and the AES cipher is created once per session (rebuilt only on rekey) instead of per frame.
+- **One packet per frame per codec.** Each encrypted wire packet is a single shared `Bytes` handed to every subscriber, so extra phones using the same codec do not duplicate encode/encrypt work.
+- **Cheap UI snapshots.** The UI receives a 10 Hz `Arc` snapshot with `Arc` device lists; audio device enumeration happens only at startup, when the device menu opens, or after switching devices.
+- **Bounded memory.** The rolling log keeps the last 10 minutes (hard-capped at 20,000 lines), and capture buffers are pooled rather than accumulated.
 
 ---
 
@@ -94,6 +86,10 @@ While Hushcast is running, type a key and press Enter:
 Allow inbound TCP on your chosen port (default `8443`) on the **Private** network profile:
 ```powershell
 New-NetFirewallRule -DisplayName "Hushcast HTTPS/WSS" -Direction Inbound -LocalPort 8443 -Protocol TCP -Action Allow -Profile Private
+```
+Allow mDNS (UDP `5353`) so `hushcast.local` resolves:
+```powershell
+New-NetFirewallRule -DisplayName "Hushcast mDNS" -Direction Inbound -LocalPort 5353 -Protocol UDP -Action Allow -Profile Private
 ```
 
 ---
@@ -108,10 +104,3 @@ cargo build --release
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
-
----
-
-## Security & Known Limitations
-- **Protected**: Passive Wi-Fi eavesdropping (TLS 1.3 + AES-256-GCM), rogue CA abuse (X.509 Name Constraints + discarded CA key), unauthorized LAN access (`Origin` check + constant-time pairing token / resume secret), and frame replay/tampering (AAD + monotonic counters).
-- **Audio Feedback**: Never play the Hushcast stream on a device whose speaker feeds back into the captured Windows playback device.
-- **iOS User Gesture**: Safari requires a tap on **Tap to start** (and **Tap to resume** if iOS blocks background auto-resume after a call or Siri interruption).

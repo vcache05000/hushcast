@@ -1,4 +1,4 @@
-use super::{AudioCaptureBackend, AudioDeviceInfo, CaptureHandle, CapturedAudio};
+use super::{AudioCaptureBackend, AudioDeviceInfo, BufferPool, CaptureHandle, CapturedAudio};
 use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
@@ -56,12 +56,13 @@ impl AudioCaptureBackend for WindowsCaptureBackend {
         &self,
         device_selector: Option<&str>,
         tx: mpsc::Sender<CapturedAudio>,
+        pool: BufferPool,
     ) -> Result<(AudioDeviceInfo, Box<dyn CaptureHandle>)> {
         let devices = self.list_output_devices()?;
         let chosen = select_device(&devices, device_selector)?;
 
         // Try cpal loopback first (cpal supports WASAPI loopback by opening an input stream on an output device).
-        match start_cpal_loopback(&chosen, tx.clone()) {
+        match start_cpal_loopback(&chosen, tx.clone(), pool.clone()) {
             Ok(handle) => {
                 info!(device = %chosen.name, rate = chosen.sample_rate, channels = chosen.channels, "Started WASAPI loopback via cpal");
                 return Ok((chosen, handle));
@@ -71,7 +72,7 @@ impl AudioCaptureBackend for WindowsCaptureBackend {
             }
         }
 
-        let (info, handle) = start_wasapi_crate_loopback(&chosen, tx)?;
+        let (info, handle) = start_wasapi_crate_loopback(&chosen, tx, pool)?;
         info!(device = %info.name, rate = info.sample_rate, channels = info.channels, "Started WASAPI loopback via wasapi crate");
         Ok((info, handle))
     }
@@ -107,6 +108,7 @@ fn select_device(devices: &[AudioDeviceInfo], selector: Option<&str>) -> Result<
 fn start_cpal_loopback(
     chosen: &AudioDeviceInfo,
     tx: mpsc::Sender<CapturedAudio>,
+    pool: BufferPool,
 ) -> Result<Box<dyn CaptureHandle>> {
     let host = cpal::default_host();
     let device = host
@@ -138,8 +140,10 @@ fn start_cpal_loopback(
                 SampleFormat::F32 => device.build_input_stream(
                     &stream_config,
                     move |data: &[f32], _| {
+                        let mut samples = pool.try_take().unwrap_or_default();
+                        samples.extend_from_slice(data);
                         let _ = tx.try_send(CapturedAudio {
-                            samples: data.to_vec(),
+                            samples,
                             sample_rate,
                             channels,
                         });
@@ -150,7 +154,8 @@ fn start_cpal_loopback(
                 SampleFormat::I16 => device.build_input_stream(
                     &stream_config,
                     move |data: &[i16], _| {
-                        let samples = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                        let mut samples = pool.try_take().unwrap_or_default();
+                        samples.extend(data.iter().map(|&s| s as f32 / 32768.0));
                         let _ = tx.try_send(CapturedAudio {
                             samples,
                             sample_rate,
@@ -163,10 +168,11 @@ fn start_cpal_loopback(
                 SampleFormat::U16 => device.build_input_stream(
                     &stream_config,
                     move |data: &[u16], _| {
-                        let samples = data
-                            .iter()
-                            .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                            .collect();
+                        let mut samples = pool.try_take().unwrap_or_default();
+                        samples.extend(
+                            data.iter()
+                                .map(|&s| (s as f32 - 32768.0) / 32768.0),
+                        );
                         let _ = tx.try_send(CapturedAudio {
                             samples,
                             sample_rate,
@@ -224,6 +230,7 @@ fn start_cpal_loopback(
 fn start_wasapi_crate_loopback(
     chosen: &AudioDeviceInfo,
     tx: mpsc::Sender<CapturedAudio>,
+    pool: BufferPool,
 ) -> Result<(AudioDeviceInfo, Box<dyn CaptureHandle>)> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
@@ -233,7 +240,7 @@ fn start_wasapi_crate_loopback(
     let join = std::thread::Builder::new()
         .name("wasapi-loopback".to_string())
         .spawn(move || {
-            if let Err(e) = wasapi_loopback_loop(chosen_clone, tx, stop_thread, &ready_tx) {
+            if let Err(e) = wasapi_loopback_loop(chosen_clone, tx, pool, stop_thread, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
         })?;
@@ -262,6 +269,7 @@ fn start_wasapi_crate_loopback(
 fn wasapi_loopback_loop(
     chosen: AudioDeviceInfo,
     tx: mpsc::Sender<CapturedAudio>,
+    pool: BufferPool,
     stop: Arc<AtomicBool>,
     ready_tx: &std::sync::mpsc::SyncSender<Result<AudioDeviceInfo>>,
 ) -> Result<()> {
@@ -338,19 +346,20 @@ fn wasapi_loopback_loop(
             continue;
         }
         let _ = capture_client.read_from_device_to_deque(&mut sample_queue);
-        let available_frames = sample_queue.len() / blockalign as usize;
-        if available_frames > 0 {
-            let byte_count = available_frames * blockalign as usize;
-            let mut bytes = Vec::with_capacity(byte_count);
-            for _ in 0..byte_count {
-                if let Some(b) = sample_queue.pop_front() {
-                    bytes.push(b);
-                }
-            }
-            let mut samples = Vec::with_capacity(bytes.len() / 4);
-            for chunk in bytes.as_chunks::<4>().0 {
-                samples.push(f32::from_le_bytes(*chunk));
-            }
+        let byte_count = (sample_queue.len() / blockalign as usize) * blockalign as usize;
+        if byte_count > 0 {
+            // Bulk-convert the deque's contiguous region instead of popping byte by byte.
+            let contiguous = sample_queue.make_contiguous();
+            let mut samples = pool.try_take().unwrap_or_default();
+            samples.reserve(byte_count / 4);
+            samples.extend(
+                contiguous[..byte_count]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes)),
+            );
+            sample_queue.drain(..byte_count);
             let _ = tx.try_send(CapturedAudio {
                 samples,
                 sample_rate: 48_000,

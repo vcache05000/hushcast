@@ -85,7 +85,12 @@ async function encryptClientControl(msgType, payloadObj, replyType) {
   } catch (_) {}
 }
 
-self.onmessage = async (ev) => {
+let msgQueue = Promise.resolve();
+self.onmessage = (ev) => {
+  msgQueue = msgQueue.then(() => handleWorkerMessage(ev)).catch(() => {});
+};
+
+async function handleWorkerMessage(ev) {
   const msg = ev.data;
   if (!msg) return;
 
@@ -204,4 +209,4 @@ self.onmessage = async (ev) => {
       self.postMessage({ type: "decrypt_error" });
     }
   }
-};
+}
