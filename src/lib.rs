@@ -5,6 +5,5 @@ pub mod config;
 pub mod crypto;
 pub mod engine;
 pub mod logs;
-pub mod mdns;
 pub mod server;
 pub mod ui;

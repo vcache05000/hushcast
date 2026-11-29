@@ -55,17 +55,7 @@ async fn run_cli_loop(engine: HushcastEngine, logs: LogBuffer, config_dir: PathB
     }
     println!("============================================================");
     println!("Hushcast URL (open on iPhone Safari):");
-    println!(
-        "  {}",
-        if snap.mdns_active {
-            &snap.server_url
-        } else {
-            &snap.server_url_ip
-        }
-    );
-    if snap.mdns_active {
-        println!("Direct-IP fallback: {}", snap.server_url_ip);
-    }
+    println!("  {}", snap.server_url);
     println!("Pairing mode is closed. Press 'p' to show a 6-digit pairing PIN (2 min).");
     println!(
         "Interactive commands: [p] show 6-digit PIN (2 min) | [l] list devices | [r <#|id>] revoke device | [k] revoke all | [e] export logs | [q] quit"

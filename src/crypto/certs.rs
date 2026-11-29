@@ -11,10 +11,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-use crate::mdns::MDNS_HOSTNAME;
-
 /// Bump when the certificate names/constraints change so old certs are regenerated.
-const CERT_VERSION: u32 = 2;
+const CERT_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct CertMeta {
@@ -107,10 +105,6 @@ pub fn ensure_tls_material(config_dir: &Path, lan_ip: IpAddr, hostname: &str) ->
         IpAddr::V6(v6) => CidrSubnet::V6(v6.octets(), [0xff; 16]),
     };
     let mut dns_permitted = vec![hostname.to_string()];
-    if !hostname.ends_with(".local") {
-        dns_permitted.push(format!("{hostname}.local"));
-    }
-    dns_permitted.push(MDNS_HOSTNAME.to_string());
     dns_permitted.sort();
     dns_permitted.dedup();
 
@@ -134,10 +128,6 @@ pub fn ensure_tls_material(config_dir: &Path, lan_ip: IpAddr, hostname: &str) ->
     server_params.distinguished_name = server_dn;
 
     let mut dns_sans = vec![hostname.to_string()];
-    if !hostname.ends_with(".local") {
-        dns_sans.push(format!("{hostname}.local"));
-    }
-    dns_sans.push(MDNS_HOSTNAME.to_string());
     dns_sans.sort();
     dns_sans.dedup();
 

@@ -1,6 +1,6 @@
 [package]
 name = "hushcast"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Low-latency end-to-end encrypted system audio streaming from PC to iPhone Safari over local Wi-Fi"
 license = "MIT"
@@ -16,7 +16,6 @@ clap = { version = "4", features = ["derive"] }
 cpal = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 futures-util = "0.3"
-mdns-sd = "0.22"
 opus = "0.3"
 qrcode = "0.14"
 rand = "0.8"

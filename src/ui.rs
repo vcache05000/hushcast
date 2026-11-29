@@ -1495,30 +1495,13 @@ impl HushcastApp {
                     Weight::Regular,
                     DIM,
                 ));
-                let primary_url = if self.snap.mdns_active {
-                    self.snap.server_url.clone()
-                } else {
-                    self.snap.server_url_ip.clone()
-                };
-                let fallback_url = if self.snap.mdns_active {
-                    Some(self.snap.server_url_ip.clone())
-                } else {
-                    None
-                };
+                let primary_url = self.snap.server_url.clone();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&primary_url).monospace().color(ACCENT));
                     if ui.small_button("Copy").clicked() {
                         ctx.copy_text(primary_url.clone());
                     }
                 });
-                if let Some(fallback) = &fallback_url {
-                    ui.label(text(
-                        format!("If hushcast.local does not resolve: {fallback}"),
-                        11.0,
-                        Weight::Regular,
-                        DIM,
-                    ));
-                }
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     draw_qr_code(ui, &primary_url, 128.0);

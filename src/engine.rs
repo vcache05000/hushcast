@@ -5,7 +5,6 @@ use crate::capture::{self, AudioDeviceInfo, BufferPool, CaptureHandle, CapturedA
 use crate::config::{AppConfig, CodecKind};
 use crate::crypto;
 use crate::crypto::e2e::SessionCrypto;
-use crate::mdns::{MdnsAdvertiser, MDNS_HOSTNAME};
 use crate::server::{self, ServerControl, ServerMetrics, ServerState, SimConfig};
 use anyhow::Result;
 use bytes::Bytes;
@@ -58,12 +57,8 @@ pub enum EngineCommand {
 #[derive(Debug, Clone)]
 pub struct EngineSnapshot {
     pub status: EngineStatus,
-    /// Primary URL advertised over mDNS (`https://hushcast.local:<port>/`).
+    /// URL phones use to reach this PC, e.g. `https://192.168.1.42:<port>/`.
     pub server_url: String,
-    /// Direct-IP fallback for networks where mDNS is blocked.
-    pub server_url_ip: String,
-    /// Whether the mDNS name is registered and should be used for the QR code.
-    pub mdns_active: bool,
     pub active_device_name: String,
     pub available_devices: Arc<Vec<AudioDeviceInfo>>,
     pub active_clients: usize,
@@ -97,7 +92,6 @@ struct ActiveStream {
     active_clients: Arc<AtomicUsize>,
     max_clients: usize,
     server: ServerState,
-    mdns: Option<MdnsAdvertiser>,
 }
 
 /// Controllable Hushcast streaming, pairing, and server engine.
@@ -117,15 +111,13 @@ impl HushcastEngine {
 
         let backend = capture::default_backend();
         let available_devices = backend.list_output_devices().unwrap_or_default();
-        let (server_url, server_url_ip) = urls_for(&cfg);
+        let server_url = url_for(&cfg);
 
         let mut initial_snapshot = {
             let p = pairing.lock().unwrap();
             EngineSnapshot {
                 status: EngineStatus::Stopped,
                 server_url,
-                server_url_ip,
-                mdns_active: false,
                 active_device_name: "Default".to_string(),
                 available_devices: Arc::new(available_devices),
                 active_clients: 0,
@@ -151,7 +143,6 @@ impl HushcastEngine {
                     initial_snapshot.active_device_name = dev_name;
                     initial_snapshot.status = EngineStatus::Running;
                     initial_snapshot.capture_running = true;
-                    initial_snapshot.mdns_active = stream.mdns.is_some();
                     active_stream = Some(stream);
                 }
                 Err((code, msg)) => {
@@ -207,9 +198,7 @@ impl HushcastEngine {
                                     snap.ca_fingerprint_sha256 = tls_mat.ca_fingerprint_sha256.clone();
                                     snap.mobileconfig_path = tls_mat.mobileconfig_path.clone();
                                 }
-                                let (mdns_url, ip_url) = urls_for(&current_cfg);
-                                snap.server_url = mdns_url;
-                                snap.server_url_ip = ip_url;
+                                snap.server_url = url_for(&current_cfg);
                                 snap.max_clients = current_cfg.max_clients;
                                 snap.preferred_codec = current_cfg.codec;
                                 snap.status = EngineStatus::Starting;
@@ -221,7 +210,6 @@ impl HushcastEngine {
                                         snap.status = EngineStatus::Running;
                                         snap.capture_running = true;
                                         snap.last_error = None;
-                                        snap.mdns_active = stream.mdns.is_some();
                                         silence_since = None;
                                         stream_opt = Some(stream);
                                         info!(
@@ -235,7 +223,6 @@ impl HushcastEngine {
                                         warn!(code = %code, error = %msg, "Failed to start streaming");
                                         snap.status = EngineStatus::Error { code, message: msg.clone() };
                                         snap.capture_running = false;
-                                        snap.mdns_active = false;
                                         snap.last_error = Some(msg);
                                     }
                                 }
@@ -474,12 +461,9 @@ fn advertised_ip(cfg: &AppConfig) -> IpAddr {
     }
 }
 
-fn urls_for(cfg: &AppConfig) -> (String, String) {
+fn url_for(cfg: &AppConfig) -> String {
     let ip = advertised_ip(cfg);
-    (
-        format!("https://{}:{}/", MDNS_HOSTNAME, cfg.port),
-        format!("https://{}:{}/", ip, cfg.port),
-    )
+    format!("https://{}:{}/", ip, cfg.port)
 }
 
 fn start_stream_runtime(
@@ -496,23 +480,6 @@ fn start_stream_runtime(
             format!("Port {} is in use ({e}). Change the port in Settings.", cfg.port),
         ));
     }
-
-    let advertise_ip = advertised_ip(cfg);
-    let mdns = match MdnsAdvertiser::start(advertise_ip, cfg.port) {
-        Ok(advertiser) => {
-            info!(
-                host = MDNS_HOSTNAME,
-                ip = %advertise_ip,
-                port = cfg.port,
-                "mDNS name advertised"
-            );
-            Some(advertiser)
-        }
-        Err(e) => {
-            warn!(error = %e, "mDNS advertisement failed; falling back to the IP URL");
-            None
-        }
-    };
 
     let initial_key = pairing.lock().unwrap().session_key();
     let session_crypto = Arc::new(Mutex::new(SessionCrypto::from_key(initial_key)));
@@ -564,17 +531,14 @@ fn start_stream_runtime(
     let default_mode = Arc::new(Mutex::new(cfg.default_buffer_mode));
     let lock_mode = Arc::new(AtomicBool::new(cfg.lock_buffer_mode));
 
+    let advertise_ip = advertised_ip(cfg);
     let mut allowed_origins = vec![
         format!("https://{}:{}", advertise_ip, cfg.port),
         format!("https://{}:{}", cfg.hostname, cfg.port),
-        format!("https://{}.local:{}", cfg.hostname, cfg.port),
-        format!("https://{}:{}", MDNS_HOSTNAME, cfg.port),
     ];
     if cfg.port == 443 {
         allowed_origins.push(format!("https://{advertise_ip}"));
         allowed_origins.push(format!("https://{}", cfg.hostname));
-        allowed_origins.push(format!("https://{}.local", cfg.hostname));
-        allowed_origins.push(format!("https://{MDNS_HOSTNAME}"));
     }
     allowed_origins.sort();
     allowed_origins.dedup();
@@ -637,7 +601,6 @@ fn start_stream_runtime(
             active_clients,
             max_clients: cfg.max_clients,
             server: stream_server,
-            mdns,
         },
         dev_info.name,
     ))
@@ -661,7 +624,6 @@ fn stop_stream_runtime(
     snap.capture_running = false;
     snap.active_clients = 0;
     snap.silence_secs = 0.0;
-    snap.mdns_active = false;
 }
 
 fn refresh_pairing(pairing: &Arc<Mutex<PairingManager>>, snap: &mut EngineSnapshot) {

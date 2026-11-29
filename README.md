@@ -6,7 +6,7 @@
 
 ## About
 
-Hushcast streams everything playing on your PC straight to iPhone over your local Wi-Fi. Just run a single program on Windows, scan the QR code in the app, and open **`https://hushcast.local`** with private, encrypted audio and lock-screen controls.
+Hushcast streams everything playing on your PC straight to iPhone over your local Wi-Fi. Just run a single program on Windows, scan the QR code in the app, and open the URL it shows with private, encrypted audio and lock-screen controls.
 
 ---
 
@@ -14,7 +14,7 @@ Hushcast streams everything playing on your PC straight to iPhone over your loca
 
 - **No iOS App Needed:** Works directly in iPhone Safari-no App Store downloads, accounts, or sideloading required.
 - **Zero-Install Windows App:** Runs from a single portable `hushcast.exe` file without cluttering your PC with extra dependencies.
-- **mDNS Name:** Open `https://hushcast.local` from the iPhone — no IP address to remember.
+- **Simple URL:** The pairing screen shows the exact `https://<PC-IP>:<port>/` link and a QR code — no account or app install.
 - **Low-Latency Audio:** Streams crisp stereo audio in real time, with adjustable buffer modes so you can prioritize either rock-solid stability or minimal delay.
 - **Private & Encrypted:** Keeps your audio locked to your own devices on your local network using end-to-end encryption and a pairing key that never leaves your phone.
 - **Lock-Screen & Background Playback:** Keeps playing even when you lock your iPhone or switch apps, complete with Control Center playback controls and quick resume after phone calls.
@@ -37,9 +37,11 @@ Hushcast streams everything playing on your PC straight to iPhone over your loca
 ```
 
 ### 2. Connecting
-1. In the desktop app, open **Settings → Pair new phone**, then scan the QR code with the iPhone Camera app. The QR uses **`https://hushcast.local:<port>/`**; the direct-IP fallback is shown under it.
+1. In the desktop app, open **Settings → Pair new phone**, then scan the QR code with the iPhone Camera app. The QR encodes the PC's LAN URL (for example **`https://192.168.1.42:8443/`**); the same URL is shown so you can type it manually.
 2. Enter PIN shown on desktop app
 3. Tap **Tap to start** in Safari (required by iOS before audio playback can begin).
+
+Both devices must be on the same Wi-Fi/LAN. If the URL does not load, allow inbound TCP on the chosen port (default `8443`) in Windows Firewall and check that the router does not isolate clients.
 
 ---
 
@@ -87,10 +89,7 @@ Allow inbound TCP on your chosen port (default `8443`) on the **Private** networ
 ```powershell
 New-NetFirewallRule -DisplayName "Hushcast HTTPS/WSS" -Direction Inbound -LocalPort 8443 -Protocol TCP -Action Allow -Profile Private
 ```
-Allow mDNS (UDP `5353`) so `hushcast.local` resolves:
-```powershell
-New-NetFirewallRule -DisplayName "Hushcast mDNS" -Direction Inbound -LocalPort 5353 -Protocol UDP -Action Allow -Profile Private
-```
+If Windows classifies your network as **Public**, either switch it to Private or use `-Profile Any` on the rule. Both devices must be on the same LAN.
 
 ---
 
